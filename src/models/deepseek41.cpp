@@ -222,6 +222,20 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd_head, n_embd_indexer}, TENSOR_NOT_REQUIRED);
         layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {n_embd_indexer}, TENSOR_NOT_REQUIRED);
 
+        // Optional NVFP4 per-tensor global scales (ModelOpt weight_scale_2), written by the converter
+        // as "<name>.scale" F32 [1]. GGML_TYPE_NVFP4 blocks carry only the E4M3 sub-block scales, so
+        // the graph multiplies the matmul result by this scalar. Absent tensors leave the pointers
+        // null and every site below degrades to a plain matmul. The shared-expert scales are picked up
+        // by the generic ".scale" pass in llama_model::load_tensors (ffn_*_shexp_s).
+        layer.wq_a_s = create_tensor(tn(LLM_TENSOR_ATTN_Q_A,   "scale", i), {1}, TENSOR_NOT_REQUIRED);
+        layer.wq_b_s = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,   "scale", i), {1}, TENSOR_NOT_REQUIRED);
+        layer.wkv_s  = create_tensor(tn(LLM_TENSOR_ATTN_KV,    "scale", i), {1}, TENSOR_NOT_REQUIRED);
+        layer.wo_a_s = create_tensor(tn(LLM_TENSOR_ATTN_OUT_A, "scale", i), {1}, TENSOR_NOT_REQUIRED);
+        layer.wo_b_s = create_tensor(tn(LLM_TENSOR_ATTN_OUT_B, "scale", i), {1}, TENSOR_NOT_REQUIRED);
+        if (layer.indexer_attn_q_b) {
+            layer.indexer_attn_q_b_s = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "scale", i), {1}, TENSOR_NOT_REQUIRED);
+        }
+
         layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
         // vision variant only: routing bias for image tokens
@@ -611,12 +625,16 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_tail(
     out = ggml_permute(ctx0, out, 0, 2, 1, 3);
 
     ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
+    if (layer.wo_a_s) {
+        // one scalar for all groups, so it commutes with the grouped matmul
+        oa = ggml_mul(ctx0, oa, layer.wo_a_s);
+    }
     cb(oa, "attn_wo_a", il);
 
     oa = ggml_permute(ctx0, oa, 0, 2, 1, 3);
     oa = ggml_cont_2d(ctx0, oa, o_lora_rank*n_groups, nt);
 
-    out = build_lora_mm(layer.wo_b, oa);
+    out = build_lora_mm(layer.wo_b, oa, layer.wo_b_s);
     cb(out, "attn_out", il);
 
     return out;
@@ -643,7 +661,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
     GGML_ASSERT(inp_comp.kq_mask);
     GGML_ASSERT(n_idx_head_dim >= n_idx_head_rope);
 
-    ggml_tensor * idx_q = build_lora_mm(layer.indexer_attn_q_b, qr);
+    ggml_tensor * idx_q = build_lora_mm(layer.indexer_attn_q_b, qr, layer.indexer_attn_q_b_s);
     idx_q = ggml_reshape_3d(ctx0, idx_q, n_idx_head_dim, n_idx_head, nt);
     idx_q = ggml_rope_ext(ctx0, idx_q, inp_pos, nullptr, n_idx_head_rope, rope_type, n_ctx_orig,
             hparams.dsv4_compress_rope_base, freq_scale, ext_factor,
@@ -754,11 +772,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
     const dsv41_rope_cfg rc = rope_cfg(il);
 
     // Query. V4 normalizes again after wq_b; V4.1 normalizes only the low rank part.
-    ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
+    ggml_tensor * qr = build_lora_mm(layer.wq_a, cur, layer.wq_a_s);
     qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "qr", il);
 
-    ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
+    ggml_tensor * q = build_lora_mm(layer.wq_b, qr, layer.wq_b_s);
     q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, nt);
     q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_embd_head_rope, rope_type, rc.n_ctx_orig,
             rc.base, rc.scale, rc.ext_factor, rc.attn_factor, rc.beta_fast, rc.beta_slow);
@@ -766,7 +784,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
     cb(q, "q", il);
 
     // the sliding window KV, which every layer keeps for itself
-    ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
+    ggml_tensor * kv = build_lora_mm(layer.wkv, cur, layer.wkv_s);
     kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
     kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, nt);
     kv = ggml_rope_ext(ctx0, kv, inp_pos, nullptr, n_embd_head_rope, rope_type, rc.n_ctx_orig,
@@ -1063,9 +1081,9 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
         }
 
         ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
+                layer.ffn_up_shexp,   nullptr, layer.ffn_up_shexp_s,
+                layer.ffn_gate_shexp, nullptr, layer.ffn_gate_shexp_s,
+                layer.ffn_down_shexp, nullptr, layer.ffn_down_shexp_s,
                 nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
 

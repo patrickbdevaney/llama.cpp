@@ -455,6 +455,14 @@ struct llama_layer {
     struct ggml_tensor * wo_s       = nullptr;
     struct ggml_tensor * wqkv_s     = nullptr;
     struct ggml_tensor * wqkv_gate_s = nullptr;
+    // deepseek41: per-tensor NVFP4 global scales (weight_scale_2) of the low-rank attention
+    // projections and the indexer query; absent (nullptr) for non-NVFP4 files
+    struct ggml_tensor * wq_a_s             = nullptr;
+    struct ggml_tensor * wq_b_s             = nullptr;
+    struct ggml_tensor * wkv_s              = nullptr;
+    struct ggml_tensor * wo_a_s             = nullptr;
+    struct ggml_tensor * wo_b_s             = nullptr;
+    struct ggml_tensor * indexer_attn_q_b_s = nullptr;
     struct ggml_tensor * ffn_gate_s = nullptr;
     struct ggml_tensor * ffn_up_s   = nullptr;
     struct ggml_tensor * ffn_down_s = nullptr;
