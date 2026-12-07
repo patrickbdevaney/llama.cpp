@@ -32,7 +32,8 @@ template <int n_expert_used_template>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse,
+        const int cap) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
     const int expert = blockIdx.x;
@@ -47,23 +48,22 @@ static __global__ void mm_ids_helper(
     int it_compact = 0; // Running index for the compact slice of this expert.
 
     if constexpr (n_expert_used_template == 0) {
-        // Generic implementation:
+        // Generic implementation. Every matching slot gets its own compact row, so an expert may
+        // appear more than once per token (deepseek41 per-pool graphs clamp out-of-pool ids to one
+        // local expert); without duplicates the order and result are unchanged.
         for (int it = 0; it < n_tokens; ++it) {
-            int iex_used = -1; // The index at which the expert is used, if any.
-            for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
-                const int expert_used = ids[it*si1 + iex];
+            for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
+                const int iex = iex0 + threadIdx.x;
+                const int expert_used = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
                 nex_prev += expert_used < expert;
-                if (expert_used == expert) {
-                    iex_used = iex;
+                const bool match = expert_used == expert;
+                const uint64_t b = __ballot_sync(0xFFFFFFFF, match);
+                if (match) {
+                    const int idx = it_compact + __popcll(b & ((uint64_t(1) << threadIdx.x) - 1));
+                    if (idx >= cap) { __trap(); }
+                    store[idx] = mm_ids_helper_store(it, iex);
                 }
-            }
-
-            if (iex_used != -1) {
-                store[it_compact] = mm_ids_helper_store(it, iex_used);
-            }
-
-            if (warp_reduce_any<warp_size>(iex_used != -1)) {
-                it_compact++;
+                it_compact += __popcll(b);
             }
         }
     } else {
@@ -79,25 +79,16 @@ static __global__ void mm_ids_helper(
             const int iex_used = expert_used == expert ? iex : -1;
             nex_prev += expert_used < expert;
 
-            // Whether the threads at this token position have used the expert:
-            const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
-
-            // Do a scan over threads at lower token positions in warp to get the correct index for writing data:
-            int it_compact_add_lower = 0;
-#pragma unroll
-            for (int offset = neu_padded; offset < warp_size; offset += neu_padded) {
-                const int tmp = __shfl_up_sync(0xFFFFFFFF, it_compact_add_self, offset, warp_size);
-                if (threadIdx.x >= static_cast<unsigned int>(offset)) {
-                    it_compact_add_lower += tmp;
-                }
+            // One compact row per matching slot (duplicates per token allowed, see the generic path);
+            // lanes are ordered (token, iex), so without duplicates this equals the per-token scan.
+            const bool match = iex_used != -1;
+            const uint64_t b = __ballot_sync(0xFFFFFFFF, match);
+            if (match) {
+                const int idx = it_compact + __popcll(b & ((uint64_t(1) << threadIdx.x) - 1));
+                if (idx >= cap) { __trap(); }
+                store[idx] = mm_ids_helper_store(it, iex_used);
             }
-
-            if (iex_used != -1) {
-                store[it_compact + it_compact_add_lower] = mm_ids_helper_store(it, iex_used);
-            }
-
-            // The thread with the highest index in the warp always has the sum over the whole warp, use it to increment all threads:
-            it_compact += __shfl_sync(0xFFFFFFFF, it_compact_add_lower + it_compact_add_self, warp_size - 1, warp_size);
+            it_compact += __popcll(b);
         }
     }
     nex_prev = warp_reduce_sum<warp_size>(nex_prev);
@@ -143,10 +134,16 @@ static void launch_mm_ids_helper(
 
     const dim3 num_blocks(n_experts, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
-    const size_t nbytes_shared = n_tokens*sizeof(mm_ids_helper_store);
+    // room for every slot (an expert can repeat within a token) when it fits, else one per token:
+    // without duplicates an expert has <= n_tokens rows; an overflow traps instead of corrupting
+    size_t cap = size_t(n_tokens)*n_expert_used_var;
+    if (cap*sizeof(mm_ids_helper_store) > smpbo) {
+        cap = n_tokens;
+    }
+    const size_t nbytes_shared = cap*sizeof(mm_ids_helper_store);
     GGML_ASSERT(nbytes_shared <= smpbo);
     mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, (int) cap);
 }
 
 void ggml_cuda_launch_mm_ids_helper(
