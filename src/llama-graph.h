@@ -981,6 +981,16 @@ struct llm_graph_qkv {
     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
 };
 
+// One contiguous range of routed-expert slots [lo, hi) stored as its own tensor set (expert j of
+// the pool is global slot lo + j). Used when a layer's experts mix ggml types; see build_moe_ffn.
+struct llm_moe_pool {
+    int32_t lo = 0;
+    int32_t hi = 0;
+    ggml_tensor * up   = nullptr; // [n_embd, n_ff, hi - lo]
+    ggml_tensor * gate = nullptr; // [n_embd, n_ff, hi - lo]
+    ggml_tensor * down = nullptr; // [n_ff, n_embd, hi - lo]
+};
+
 struct llm_graph_context {
     const llm_arch arch;
 
@@ -1129,7 +1139,8 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             ggml_tensor * selected_experts_in = nullptr,
+      const std::vector<llm_moe_pool> * pools = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1155,7 +1166,8 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             ggml_tensor * selected_experts_in = nullptr,
+      const std::vector<llm_moe_pool> * pools = nullptr) const;
 
     //
     // inputs

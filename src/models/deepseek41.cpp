@@ -140,6 +140,34 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         }
     }
 
+    // optional per-pool routed experts; absent KV => single ffn_*_exps tensors per layer
+    {
+        std::vector<uint32_t> pool_count;
+        const std::string arch_name = ml.get_arch_name();
+        if (ml.get_arr(arch_name + ".expert_pool_count", pool_count, false)) {
+            const uint32_t n_main = hparams.n_layer();
+            if (pool_count.size() < n_main) {
+                throw std::runtime_error(format("expert_pool_count has %zu entries, need %u", pool_count.size(), n_main));
+            }
+            expert_pool_bounds.assign(n_main, {});
+            for (uint32_t il = 0; il < n_main; ++il) {
+                if (pool_count[il] == 0) {
+                    continue;   // this layer uses the plain ffn_*_exps tensors
+                }
+                auto & b = expert_pool_bounds[il];
+                ml.get_arr(arch_name + ".expert_pool_bounds." + std::to_string(il), b, true);
+                bool ok = b.size() == (size_t) pool_count[il] + 1 && b.front() == 0 && b.back() == hparams.n_expert;
+                for (size_t k = 1; ok && k < b.size(); ++k) {
+                    ok = b[k] > b[k - 1];
+                }
+                if (!ok) {
+                    throw std::runtime_error(format("layer %u: expert_pool_bounds must be 0 < ... < n_expert (%u) with %u pools",
+                                                    il, hparams.n_expert, pool_count[il]));
+                }
+            }
+        }
+    }
+
     ml.get_arr(LLM_KV_ENGRAM_MULTIPLIERS, engram_multipliers);
     ml.get_arr(LLM_KV_ENGRAM_PRIMES,      engram_primes);
     ml.get_arr(LLM_KV_ENGRAM_OFFSETS,     engram_offsets);
@@ -242,9 +270,37 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_exp_probs_b_vl = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B_VL, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
 
-        layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd,   n_expert}, 0);
-        layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+        const std::vector<uint32_t> * pb =
+            (size_t) i < expert_pool_bounds.size() && !expert_pool_bounds[i].empty() ? &expert_pool_bounds[i] : nullptr;
+        if (pb == nullptr) {
+            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd,   n_expert}, 0);
+            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd,   n_ff_exp, n_expert}, 0);
+        } else {
+            // blk.i.ffn_*_exps.pool<p>.weight, expert j of pool p = global slot lo_p + j
+            if (expert_pools.size() != (size_t) n_layer) {
+                expert_pools.assign(n_layer, {});
+            }
+            const size_t n_pool = pb->size() - 1;
+            std::vector<llm_moe_pool> pools(n_pool);
+            for (size_t p = 0; p < n_pool; ++p) {
+                const std::string suffix = "pool" + std::to_string(p) + ".weight";
+                const int64_t n_e = (int64_t) (*pb)[p + 1] - (int64_t) (*pb)[p];
+                pools[p].lo   = (int32_t) (*pb)[p];
+                pools[p].hi   = (int32_t) (*pb)[p + 1];
+                pools[p].gate = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, suffix.c_str(), i), {n_embd,   n_ff_exp, n_e}, 0);
+                pools[p].down = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, suffix.c_str(), i), {n_ff_exp, n_embd,   n_e}, 0);
+                pools[p].up   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   suffix.c_str(), i), {n_embd,   n_ff_exp, n_e}, 0);
+            }
+            if (n_pool == 1) {
+                // one pool spans all slots: plain tensors, unchanged graph
+                layer.ffn_gate_exps = pools[0].gate;
+                layer.ffn_down_exps = pools[0].down;
+                layer.ffn_up_exps   = pools[0].up;
+            } else {
+                expert_pools[i] = std::move(pools);
+            }
+        }
 
         layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd,                     n_ff_exp * n_expert_shared}, 0);
         layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_exp * n_expert_shared, n_embd                    }, 0);
@@ -1069,7 +1125,12 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
                 LLM_FFN_SILU, hparams.expert_weights_norm,
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il);
+                il,
+                /* probs_in */ nullptr, /* gate_up_exps */ nullptr,
+                /* up_exps_s */ nullptr, /* gate_exps_s */ nullptr, /* down_exps_s */ nullptr,
+                /* selected_experts_in */ nullptr,
+                (size_t) il < pmodel.expert_pools.size() && !pmodel.expert_pools[il].empty()
+                    ? &pmodel.expert_pools[il] : nullptr);
         cb(moe_out, "ffn_moe_out", il);
 
         // REAP heal gain: scales the routed weighted sum only, never the shared expert. The
