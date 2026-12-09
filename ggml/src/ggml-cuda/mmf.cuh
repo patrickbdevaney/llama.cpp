@@ -603,7 +603,9 @@ static inline void mul_mat_f_switch_ids(
     // Use the compact-ids kernel only for larger tiles; for small ncols_dst (< 16)
     // we prefer the normal mul_mat_f path with has_ids=true.
     if (has_ids_data && ncols_dst > 16) {
-        const int max_tiles = (int) ((ncols_dst + cols_per_block - 1) / cols_per_block);
+        // an expert may repeat within a token (see mmid.cu), so it can own up to ncols_dst*nchannels_dst compact
+        // columns, not ncols_dst: size the tile grid for that bound (surplus tiles return early)
+        const int max_tiles = (int) ((ncols_dst*nchannels_dst + cols_per_block - 1) / cols_per_block);
         if (max_tiles == 0) {
             return;
         }

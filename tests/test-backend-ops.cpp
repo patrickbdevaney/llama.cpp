@@ -5198,6 +5198,82 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// GGML_OP_MUL_MAT_ID with experts repeated within a token, as built by the deepseek41 per-pool routed-expert graph:
+// each token routes n_used distinct global experts out of n_global; the op runs on the pool [lo, hi) only, with
+// in-pool ids shifted to lo and every out-of-pool id clamped to local expert 0. A pool with fewer experts than
+// n_used therefore repeats local expert 0 in (almost) every token, so one expert owns up to n*n_used rows.
+struct test_mul_mat_id_pool : public test_case {
+    const ggml_type type_a;
+    const int n_global;
+    const int lo;
+    const int hi;
+    const int n_used;
+    const bool b; // broadcast b matrix (gate/up) or per-slot b (down)
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return "pool_dup," + VARS_TO_STR9(type_a, n_global, lo, hi, n_used, b, m, n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) && backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
+            return 2e-2;
+        }
+        return max_nmse_err();
+    }
+
+    test_mul_mat_id_pool(ggml_type type_a = GGML_TYPE_Q4_0, int n_global = 8, int lo = 0, int hi = 1, int n_used = 6,
+            bool b = true, int64_t m = 256, int64_t n = 64, int64_t k = 512)
+        : type_a(type_a), n_global(n_global), lo(lo), hi(hi), n_used(n_used), b(b), m(m), n(n), k(k) {
+            GGML_ASSERT(0 <= lo && lo < hi && hi <= n_global && n_used <= n_global);
+        }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, hi - lo);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * bt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, this->b ? 1 : n_used, n);
+        ggml_set_name(bt, "b");
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, bt, ids);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1208);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<int32_t> perm(n_global);
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                for (int i = 0; i < n_global; i++) {
+                    perm[i] = i;
+                }
+                std::shuffle(perm.begin(), perm.end(), rng);
+                std::vector<int32_t> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; i++) {
+                    const int32_t g = perm[i];
+                    data[i] = (g >= lo && g < hi) ? g - lo : 0;
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // GGML_OP_MUL_MAT_ID + GGML_OP_ADD or GGML_OP_MUL
 struct test_mul_mat_id_fusion : public test_case {
     const ggml_type type_a;
@@ -10148,6 +10224,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 16, b, 32, 1024, 16));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 16, b, 50, 200, 64));
     }
+
+    // experts repeated within a token (deepseek41 per-pool graphs): 1-expert pool (every slot hits local 0),
+    // a middle pool and the large tail pool; MMQ types, the IQ1_M host-sorted fallback, n across MMVQ/MMQ
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q3_K, GGML_TYPE_MXFP4, GGML_TYPE_IQ1_M}) {
+        for (bool b : {true, false}) {
+            for (int n : {1, 8, 9, 64, 256}) {
+                test_cases.emplace_back(new test_mul_mat_id_pool(type_a,  8, 0,  1, 6, b, 256, n, 512));
+                test_cases.emplace_back(new test_mul_mat_id_pool(type_a,  8, 1,  3, 6, b, 256, n, 512));
+                test_cases.emplace_back(new test_mul_mat_id_pool(type_a, 64, 4, 64, 6, b, 256, n, 512));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_F16, 8, 0, 1, 6, true, 64, 64, 256));
+    test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_F16, 8, 0, 1, 6, false, 64, 64, 256));
 
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
