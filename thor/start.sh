@@ -1,8 +1,8 @@
 #!/bin/bash
 # Launch llama-server for DeepSeek-V4.1-Flash-1017 (U312 or REAP192 GGUF) on one Jetson AGX Thor.
 #
-#   thor/start.sh                 text + vision, 16K context, port 8080
-#   DSPARK=1 thor/start.sh        add the DSpark drafter (speculative decoding)
+#   thor/start.sh                 text + vision, 16K context, port 8080 (the measured default)
+#   DSPARK=1 thor/start.sh        add the DSpark drafter (optional, NOT the default: see thor/README.md, memory)
 #   VISION=0 PORT=9000 thor/start.sh
 #
 # Settings (environment):
@@ -10,8 +10,9 @@
 #   MODEL       first GGUF file, if MODEL_DIR holds more than one model        default the only *-00001-of-*.gguf in MODEL_DIR
 #   ENGRAM_DIR  directory holding engram_L1.v41rows / engram_L14.v41rows (NVMe) default $MODEL_DIR/engram_rows
 #   CTX         context length; above 16384 the candidate-block mask keys are added  default 16384 (32768 validated)
-#   VISION      1 = load the mmproj if present                                default 1 (0 with DSPARK=1)
-#   DSPARK      1 = speculative decoding with the DSpark sidecar               default 0
+#   VISION      1 = load the mmproj if present                                default 1 (0 with DSPARK=1, to keep memory headroom)
+#   DSPARK      1 = speculative decoding with the DSpark sidecar               default 0. On U312 at 16K with the mmproj
+#               also loaded it ran 1.32x faster (median, 12 prompts) but left only 2.82 GiB free (limit 3), so it is opt-in
 #   DRAFT_N     tokens drafted per step with DSPARK=1                          default 3
 #   P_MIN       DSpark confidence cutoff per drafted token (0 = always draft DRAFT_N)  default 0.5
 #   HOST PORT   listen address                                                 default 127.0.0.1 8080
@@ -23,7 +24,7 @@ MODEL_DIR=${MODEL_DIR:-$HOME/models/DeepSeek-V4.1-Flash-1017-U312-GGUF}
 ENGRAM_DIR=${ENGRAM_DIR:-$MODEL_DIR/engram_rows}
 CTX=${CTX:-16384}
 DSPARK=${DSPARK:-0}
-VISION=${VISION:-$([ "$DSPARK" = 1 ] && echo 0 || echo 1)}    # DSpark was measured text-only
+VISION=${VISION:-$([ "$DSPARK" = 1 ] && echo 0 || echo 1)}    # drafter + mmproj together left 2.82 GiB free on U312
 DRAFT_N=${DRAFT_N:-3}
 P_MIN=${P_MIN:-0.5}     # stop a draft when the DSpark confidence head drops below this
 HOST=${HOST:-127.0.0.1}
