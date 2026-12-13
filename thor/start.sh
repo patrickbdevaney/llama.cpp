@@ -4,8 +4,12 @@
 #   thor/start.sh                 text + vision, 16K context, port 8080 (the measured default)
 #   DSPARK=1 thor/start.sh        add the DSpark drafter (optional, NOT the default: see thor/README.md, memory)
 #   VISION=0 PORT=9000 thor/start.sh
+#   PROFILE=fork-dspark thor/start.sh     a named profile from thor/profiles/thor.json (same registry as the CUDA engine's start.sh)
+#   PROFILE='default +fork_dspark' thor/start.sh   profile + lever edits (non-profile sets are flagged 'untested combination')
+#   DRY_RUN=1 thor/start.sh               print the resolved command, do not start
 #
-# Settings (environment):
+# Settings (environment; an explicit variable overrides the profile and is listed as an override in the startup header):
+#   PROFILE     lever set, resolved by thor/profiles/lever_resolve.py                default `default`
 #   MODEL_DIR   directory holding the GGUF shards (+ mmproj, dspark sidecar)   default ~/models/DeepSeek-V4.1-Flash-1017-U312-GGUF
 #   MODEL       first GGUF file, if MODEL_DIR holds more than one model        default the only *-00001-of-*.gguf in MODEL_DIR
 #   ENGRAM_DIR  directory holding engram_L1.v41rows / engram_L14.v41rows (NVMe) default $MODEL_DIR/engram_rows
@@ -22,17 +26,19 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$here/build-thor/bin}
 MODEL_DIR=${MODEL_DIR:-$HOME/models/DeepSeek-V4.1-Flash-1017-U312-GGUF}
 ENGRAM_DIR=${ENGRAM_DIR:-$MODEL_DIR/engram_rows}
-CTX=${CTX:-16384}
-DSPARK=${DSPARK:-0}
-VISION=${VISION:-$([ "$DSPARK" = 1 ] && echo 0 || echo 1)}    # drafter + mmproj together left 2.82 GiB free on U312
-DRAFT_N=${DRAFT_N:-3}
-P_MIN=${P_MIN:-0.5}     # stop a draft when the DSpark confidence head drops below this
-HOST=${HOST:-127.0.0.1}
-PORT=${PORT:-8080}
+PROFILE=${PROFILE:-default}
+DRY_RUN=${DRY_RUN:-0}
 
 die() { echo "start.sh: $*" >&2; exit 1; }
 
 [ -x "$BIN/llama-server" ] || die "no $BIN/llama-server; run thor/build.sh first"
+# The lever set (profiles/thor.json, resolver profiles/lever_resolve.py): sets CTX VISION DSPARK DRAFT_N P_MIN HOST PORT, prints
+# the resolved set to stderr, refuses (never silently drops) a lever that is unknown, failed its gate or conflicts.
+RESOLVER=$(dirname "$0")/profiles/lever_resolve.py
+[ -f "$RESOLVER" ] || die "missing $RESOLVER (copy of the pipeline repo's profiles/; ops/runner/sync_to_fork.sh)"
+resolved=$(python3 -I "$RESOLVER" --engine fork --profile "$PROFILE" --registry "$(dirname "$0")/profiles/thor.json" --ckpt "$MODEL_DIR") \
+    || die "profile '$PROFILE' refused (see the [runner] line above)"
+eval "$resolved"
 if [ -n "${MODEL:-}" ]; then
     model=$MODEL
 else
@@ -62,6 +68,7 @@ done
 case $(realpath "$ENGRAM_DIR") in /media/*|/mnt/usb*) die "ENGRAM_DIR is on removable media; copy the row files to NVMe" ;; esac
 
 # Thor has unified memory: a second model-loading process beside this one can hard-reboot the box.
+if [ "$DRY_RUN" != 1 ]; then
 for p in llama-server llama-cli llama-mtmd-cli v41_server v41_decode vllm; do
     pgrep -x "$p" >/dev/null && die "$p is already running; stop it first (unified memory)"
 done
@@ -71,6 +78,7 @@ if [ "$avail" -lt $((need + 4)) ]; then
     sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
     avail=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
     [ "$avail" -ge "$need" ] || die "only $avail GiB available, need ~$need"
+fi
 fi
 
 args=(-m "$model" -ngl 999 -c "$CTX" -np 1 --jinja --host "$HOST" --port "$PORT")
@@ -97,5 +105,6 @@ fi
 export LLAMA_ENGRAM_ROWFILE_DIR=$ENGRAM_DIR
 export LD_LIBRARY_PATH=$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 echo "start.sh: llama-server ${args[*]} ${EXTRA:-}" >&2
+[ "$DRY_RUN" = 1 ] && exit 0
 # shellcheck disable=SC2086
 exec "$BIN/llama-server" "${args[@]}" ${EXTRA:-}

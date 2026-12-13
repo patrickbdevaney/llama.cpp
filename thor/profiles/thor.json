@@ -1,0 +1,130 @@
+{
+  "schema": 1,
+  "doc": "Profile registry for the Thor runtime (docs/research/V13_FOLLOWONS.md section E). Resolver: profiles/lever_resolve.py. Both start.sh files take PROFILE=. 'default' is the canonical inference mode and reproduces v1.1 exactly until a lever is promoted (promotion rule: V13_FOLLOWONS section E).",
+  "floors": {
+    "mem_available_after_load_gib": 4,
+    "reference_free_after_load": [
+      {"engine": "cuda", "seqmax": 524288, "spec": 3, "free_gib": 4.6, "basis": "C2-E amendment 12-12a, measured: 524288 + drafter leaves ~4.6 GiB after load"}
+    ],
+    "engram_safe_nvme_gb_s": null,
+    "engram_safe_basis": "unmeasured as a single number; C2-E clause c3 gates Engram submit->all p95 <= 2.5 ms instead"
+  },
+  "levers": {
+    "dense_nvfp4_gptq": {
+      "title": "GPTQ-rounded NVFP4 dense overlay (lever 1)", "kind": "runtime", "engines": ["cuda"], "lossless": false,
+      "status": "default", "gate": {"id": "LEVER1", "verdict": "PASS", "doc": "docs/levers/LEVER1_RESULT.md"},
+      "dir": "levers/L1_gptq_overlay",
+      "env_paths": {"DSV4_NVFP4_OVERLAY": {"first_existing": ["{CKPT}/overlay_nvfp4_gptq", "{CKPT}/overlay_nvfp4"], "required": true}},
+      "capability": {"binary_string": "DSV4_NVFP4_OVERLAY"},
+      "costs": {"resident_gib": null, "nvme_gb_per_token": 0, "extra_layer_passes": 0},
+      "legacy_env": {"OVERLAY": {"0": "-"}}
+    },
+    "dspark": {
+      "title": "DSpark speculative decoding with the checkpoint's own drafter (K drafts per verify)", "kind": "runtime", "engines": ["cuda"], "lossless": true,
+      "status": "default", "gate": {"id": "S11/held-out", "verdict": "PASS (1.345x mean over AR, greedy ids identical)", "doc": "cuda/README.md"},
+      "dir": "levers/SPEC_dspark",
+      "params": {"k": {"default": 3, "min": 1, "max": 7}},
+      "args": ["--spec", "{k}"],
+      "costs": {"resident_gib": 6, "resident_basis": "start.sh header: SPEC=0 frees ~6 GiB", "nvme_gb_per_token": 0, "extra_layer_passes": 0},
+      "legacy_env": {"SPEC": {"0": "-", "*": "k"}}
+    },
+    "spec_conf": {
+      "title": "S9 confidence-stopped verify width", "kind": "runtime", "engines": ["cuda"], "lossless": true, "status": "default",
+      "gate": {"id": "S9", "verdict": "PASS (K=3 geomean 1.299x -> 1.325x)", "doc": "cuda/src/v41_engine.cu"},
+      "dir": "levers/SPEC_dspark", "requires": ["dspark"],
+      "off_env": {"V41_SPEC_CONF": "0"}, "capability": {"binary_string": "V41_SPEC_CONF"},
+      "costs": {"resident_gib": 0, "nvme_gb_per_token": 0, "extra_layer_passes": 0}
+    },
+    "suffix_spec": {
+      "title": "Suffix/n-gram draft rows added to the verify (exact, K <= 7)", "kind": "runtime", "engines": ["cuda"], "lossless": true, "status": "default",
+      "gate": {"id": "S8", "verdict": "PASS (spec == AR with K <= 7; K 8 breaks exactness, clamped)", "doc": "SPRINT_LOG, memory spec-verify-width-exactness-trap"},
+      "dir": "levers/SPEC_dspark", "requires": ["dspark"],
+      "off_env": {"V41_SFX": "0"}, "capability": {"binary_string": "V41_SFX"},
+      "costs": {"resident_gib": 0, "nvme_gb_per_token": 0, "extra_layer_passes": 0}
+    },
+    "tempquant": {
+      "title": "A5 TempQuant: sampled temperatures x 1.04 (greedy untouched)", "kind": "runtime", "engines": ["cuda"], "lossless": false, "status": "default",
+      "gate": {"id": "A5/Gate 0", "verdict": "PASS (T* = 1.04, kl32 -0.015 [-0.025, -0.006])", "doc": "docs/levers/GATE0_RESULT.md"},
+      "dir": "levers/A5_tempquant",
+      "off_env": {"V41_TEMPQUANT": "1"}, "capability": {"binary_string": "V41_TEMPQUANT"},
+      "costs": {"resident_gib": 0, "nvme_gb_per_token": 0, "extra_layer_passes": 0}
+    },
+    "c2_lazyfill": {
+      "title": "C2 lazy-fill: per-layer LRU of k tail experts fetched from NVMe", "kind": "runtime", "engines": ["cuda"], "lossless": false,
+      "status": "gate-pending", "branch": "engine-c2-lazy (merged into engine-v12-k16)",
+      "gate": {"id": "C2-E / K16-R", "verdict": "pending", "doc": "docs/levers/C2_ENGINE_RESULT.md, docs/levers/K16_RESULT.md"},
+      "dir": "levers/C2_lazyfill",
+      "params": {"k": {"default": 8, "min": 1, "max": 32}},
+      "env": {"V41_LF": "1", "V41_LF_K": "{k}", "V41_LF_RESERVE_GIB": "4"},
+      "capability": {"binary_string": "V41_LF_K"},
+      "param_requires": [{"param": "k", "gt": 8, "requires": ["reclaim_l"], "reason": "k16 is funded by the DS-2 reclaim (RECLAIM-L); without it the 4 GiB floor auto-clamps k"}],
+      "costs": {"resident_gib_per_k": 0.289, "resident_basis": "C2-E registration: k8 = 2.31 GiB", "nvme_gb_per_token": null, "nvme_basis": "per-run lazy stats mb_per_token (K16-R result), unmeasured on the engine", "extra_layer_passes": 0}
+    },
+    "reclaim_l": {
+      "title": "DS-2 RECLAIM-L: embed.weight as an NVMe row store + vision tower loaded on the first image", "kind": "runtime", "engines": ["cuda"], "lossless": true,
+      "status": "gate-pending", "branch": "engine-reclaim (merged into engine-v12-k16)",
+      "gate": {"id": "RECLAIM-L", "verdict": "pending", "doc": "docs/levers/RECLAIM_RESULT.md"},
+      "dir": "levers/DS2_reclaim",
+      "env": {"V41_EMBED_NVME": "1", "V41_VISION_LAZY": "1"},
+      "capability": {"binary_string": "V41_EMBED_NVME"},
+      "costs": {"resident_gib": -2.16, "resident_basis": "registered estimate 2.16 GiB (embed 1.23 + vision 0.93); gate L6 requires >= 2.0 measured", "nvme_gb_per_token": 0.00001, "extra_layer_passes": 0}
+    },
+    "loopguard_a1": {
+      "title": "A1 loop detector + redraw (harness proxy)", "kind": "harness", "engines": [], "lossless": false, "status": "failed-gate",
+      "gate": {"id": "A1", "verdict": "FAIL (loops 136 -> 118; needed <= 68)", "doc": "docs/A1_GATE.md"}, "dir": "levers/A1_loopguard"
+    },
+    "norm_gain_kd_l3": {
+      "title": "L3 norm-gain KD (checkpoint change)", "kind": "checkpoint", "engines": [], "lossless": false, "status": "failed-gate",
+      "gate": {"id": "LEVER3", "verdict": "SCREEN FAIL (rescored pass@1 0.160 vs 0.127, p 0.36)", "doc": "docs/levers/LEVER3_PLAN.md"}, "dir": "levers/L3_normgain_kd"
+    },
+    "realloc_l2": {
+      "title": "L2 sensitive-expert re-allocation / swap (checkpoint change)", "kind": "checkpoint", "engines": [], "lossless": false, "status": "closed",
+      "gate": {"id": "LEVER2/2b", "verdict": "FAIL (d +0.0004 [-0.0032, +0.0039]; 2b FAIL)", "doc": "docs/levers/LEVER2_RESULT.md"}, "dir": "levers/L2_realloc"
+    },
+    "moe_kern": {
+      "title": "DS-8 step 2 moe_kern r1 (bit-exact MoE GEMV tiling)", "kind": "runtime", "engines": ["cuda"], "lossless": true, "status": "branch-only",
+      "branch": "engine-moe-kern", "gate": {"id": "moe_kern", "verdict": "INCOMPLETE (first non-PASS K2); legacy stays", "doc": "docs/levers/MOE_KERN_RESULT.md"},
+      "dir": "levers/DS8_moe_kern"
+    },
+    "batch_slots": {
+      "title": "Batched decode (--slots)", "kind": "runtime", "engines": ["cuda"], "lossless": false, "status": "failed-gate",
+      "branch": "engine-batch-s6", "gate": {"id": "B-1..B-4", "verdict": "FAIL on B-4 only (sampled-head TV); --slots not shipped; DS-7 re-gate planned", "doc": "SPRINT_LOG 12-09 17:15"},
+      "dir": "levers/DS7_batch"
+    },
+    "fork_vision": {
+      "title": "mmproj vision tower (llama.cpp fork)", "kind": "runtime", "engines": ["fork"], "lossless": true, "status": "default",
+      "gate": {"id": "v1.1 GGUF", "verdict": "shipped", "doc": "llamacpp/fork-pub/thor/README.md"}, "dir": "levers/FORK_runtime",
+      "costs": {"resident_gib": null, "nvme_gb_per_token": 0, "extra_layer_passes": 0}
+    },
+    "fork_dspark": {
+      "title": "DSpark drafter sidecar (llama.cpp fork)", "kind": "runtime", "engines": ["fork"], "lossless": true, "status": "opt-in",
+      "gate": {"id": "v1.1 GGUF", "verdict": "1.32x median on U312 @16K, 2.82 GiB free with mmproj (limit 3): opt-in", "doc": "llamacpp/fork-pub/thor/README.md"},
+      "dir": "levers/FORK_runtime",
+      "params": {"draft_n": {"default": 3, "min": 1, "max": 8}, "p_min": {"default": 0.5, "min": 0, "max": 1}},
+      "conflicts": [{"with": "fork_vision", "reason": "drafter + mmproj together left 2.82 GiB free on U312 (floor 3); vision is switched off when DSPARK=1 unless VISION=1 is set explicitly", "soft": true}],
+      "costs": {"resident_gib": null, "nvme_gb_per_token": 0, "extra_layer_passes": 0}
+    }
+  },
+  "profiles": {
+    "default": {
+      "tier": "gated", "doc": "The canonical mode. Equals legacy-v1.1 until a lever is promoted.",
+      "levers": {"cuda": ["dense_nvfp4_gptq", "dspark", "spec_conf", "suffix_spec", "tempquant"], "fork": ["fork_vision"]},
+      "settings": {"cuda": {"SEQMAX": 32768, "HOST": "127.0.0.1", "PORT": 8000}, "fork": {"CTX": 16384, "HOST": "127.0.0.1", "PORT": 8080}}
+    },
+    "legacy-v1.1": {
+      "tier": "gated", "doc": "Exact v1.1 behaviour, for A/B and rollback. Never edited after v1.1; default may diverge from it.",
+      "levers": {"cuda": ["dense_nvfp4_gptq", "dspark", "spec_conf", "suffix_spec", "tempquant"], "fork": ["fork_vision"]},
+      "settings": {"cuda": {"SEQMAX": 32768, "HOST": "127.0.0.1", "PORT": 8000}, "fork": {"CTX": 16384, "HOST": "127.0.0.1", "PORT": 8080}}
+    },
+    "v1.2-candidate": {
+      "tier": "pending-gate", "doc": "U312 + k16 expert cache + RECLAIM-L (K16-R gate). Not usable until the merged binary passes; resolver refuses it unless the binary has the capability.",
+      "levers": {"cuda": ["dense_nvfp4_gptq", "dspark", "spec_conf", "suffix_spec", "tempquant", "reclaim_l", "c2_lazyfill:k=16"], "fork": ["fork_vision"]},
+      "settings": {"cuda": {"SEQMAX": 32768, "HOST": "127.0.0.1", "PORT": 8000}, "fork": {"CTX": 16384, "HOST": "127.0.0.1", "PORT": 8080}}
+    },
+    "fork-dspark": {
+      "tier": "gated", "doc": "llama.cpp fork with the DSpark drafter (vision off), the opt-in documented in thor/README.md.",
+      "levers": {"cuda": [], "fork": ["fork_dspark"]},
+      "settings": {"fork": {"CTX": 16384, "HOST": "127.0.0.1", "PORT": 8080}}
+    }
+  }
+}
