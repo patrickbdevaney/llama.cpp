@@ -109,6 +109,10 @@ public:
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
+    // optional: run after a successful graph compute, once the scheduler is synchronized (outputs readable)
+    virtual bool needs_post_compute() const { return false; }
+    virtual void post_compute(const llama_ubatch * ubatch) { GGML_UNUSED(ubatch); }
+
     // return true if the resulting input tensors using the provided graph parameters would be
     //   the same as the previous input tensors that we have currently stored in the object
     virtual bool can_reuse(const llm_graph_params & params) {
@@ -912,6 +916,10 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+
+    // true if an input wants post_compute(); the caller synchronizes the scheduler first
+    bool needs_post_compute() const;
+    void post_compute(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
@@ -989,6 +997,10 @@ struct llm_moe_pool {
     ggml_tensor * up   = nullptr; // [n_embd, n_ff, hi - lo]
     ggml_tensor * gate = nullptr; // [n_embd, n_ff, hi - lo]
     ggml_tensor * down = nullptr; // [n_ff, n_embd, hi - lo]
+
+    // tiered pool (DeepSeek-V4.1 384 GGUF): up/gate/down hold a slot cache, and the local id of expert e is
+    // slot_map[e] (F32 [1, n_expert]) instead of e - lo
+    ggml_tensor * slot_map = nullptr;
 };
 
 struct llm_graph_context {

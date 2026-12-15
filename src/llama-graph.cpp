@@ -1359,6 +1359,23 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     }
 }
 
+bool llm_graph_result::needs_post_compute() const {
+    for (const auto & input : inputs) {
+        if (input->needs_post_compute()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llm_graph_result::post_compute(const llama_ubatch * ubatch) {
+    for (auto & input : inputs) {
+        if (input->needs_post_compute()) {
+            input->post_compute(ubatch);
+        }
+    }
+}
+
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
@@ -2197,7 +2214,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * weights_p   = weights;
         if (pools) {
             const llm_moe_pool & pl = (*pools)[ip];
-            GGML_ASSERT(pl.lo < pl.hi && pl.up && pl.gate && pl.down && pl.up->ne[2] == pl.hi - pl.lo);
+            GGML_ASSERT(pl.lo < pl.hi && pl.up && pl.gate && pl.down && (pl.slot_map || pl.up->ne[2] == pl.hi - pl.lo));
             up_exps_p   = pl.up;
             gate_exps_p = pl.gate;
             down_exps_p = pl.down;
@@ -2206,7 +2223,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * lt_hi = ggml_step(ctx0, ggml_scale_bias(ctx0, ids_f, -1.0f, (float) pl.hi - 0.5f));
             ggml_tensor * in_p  = ggml_mul(ctx0, ge_lo, lt_hi);                     // [n_expert_used, n_tokens] 0/1
             cb(in_p, "ffn_moe_pool_mask", il);
-            ggml_tensor * loc   = ggml_mul(ctx0, ggml_scale_bias(ctx0, ids_f, 1.0f, -(float) pl.lo), in_p);
+            ggml_tensor * loc_e = nullptr;
+            if (pl.slot_map) {
+                // get_rows wants 1-D ids here (2-D ids index a batched source)
+                ggml_tensor * sel = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+                sel   = ggml_reshape_1d(ctx0, sel, ggml_nelements(sel));
+                loc_e = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, pl.slot_map, sel), ids_f->ne[0], ids_f->ne[1]);
+            } else {
+                loc_e = ggml_scale_bias(ctx0, ids_f, 1.0f, -(float) pl.lo);
+            }
+            ggml_tensor * loc   = ggml_mul(ctx0, loc_e, in_p);
             ids_p     = ggml_cast(ctx0, loc, GGML_TYPE_I32);                        // exact integer floats
             cb(ids_p, "ffn_moe_pool_ids", il);
             weights_p = ggml_mul(ctx0, weights,

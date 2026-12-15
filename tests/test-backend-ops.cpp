@@ -5274,6 +5274,79 @@ struct test_mul_mat_id_pool : public test_case {
     }
 };
 
+// Tiered tail pool of the DeepSeek-V4.1 384 GGUF (build_moe_ffn with llm_moe_pool::slot_map): global ids -> cache
+// slot via get_rows of an F32 slot map, out-of-pool pairs -> slot 0, then mul_mat_id on the slot cache.
+struct test_mul_mat_id_tiered : public test_case {
+    const ggml_type type_a;
+    const int n_global;
+    const int lo;
+    const int n_slots;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    std::string vars() override {
+        return "tiered," + VARS_TO_STR8(type_a, n_global, lo, n_slots, n_used, m, n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_id_tiered(ggml_type type_a = GGML_TYPE_IQ1_M, int n_global = 384, int lo = 312, int n_slots = 16,
+            int n_used = 6, int64_t m = 256, int64_t n = 8, int64_t k = 512)
+        : type_a(type_a), n_global(n_global), lo(lo), n_slots(n_slots), n_used(n_used), m(m), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_slots);
+        ggml_set_name(as, "as");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * slot_map = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_global);
+        ggml_set_name(slot_map, "slot_map");
+        ggml_tensor * bt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+        ggml_set_name(bt, "b");
+
+        ggml_tensor * ids_f = ggml_cast(ctx, ids, GGML_TYPE_F32);
+        ggml_tensor * ge_lo = ggml_step(ctx, ggml_scale_bias(ctx, ids_f,  1.0f, 0.5f - (float) lo));
+        ggml_tensor * lt_hi = ggml_step(ctx, ggml_scale_bias(ctx, ids_f, -1.0f, (float) n_global - 0.5f));
+        ggml_tensor * in_p  = ggml_mul(ctx, ge_lo, lt_hi);
+        ggml_tensor * loc_e = ggml_reshape_2d(ctx, ggml_get_rows(ctx, slot_map, ggml_reshape_1d(ctx, ids, n_used * n)), n_used, n);
+        ggml_tensor * ids_p = ggml_cast(ctx, ggml_mul(ctx, loc_e, in_p), GGML_TYPE_I32);
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, bt, ids_p);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(384);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "slot_map") == 0) {
+                std::vector<float> sm(n_global, 0.0f);
+                for (int e = lo; e < n_global; ++e) {
+                    sm[e] = (float) (rng() % n_slots);
+                }
+                ggml_backend_tensor_set(t, sm.data(), 0, sm.size() * sizeof(float));
+            } else if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> perm(n_global);
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    for (int i = 0; i < n_global; i++) {
+                        perm[i] = i;
+                    }
+                    // bias toward the tail so most rows have tail picks
+                    std::shuffle(perm.begin() + lo - n_used, perm.end(), rng);
+                    std::vector<int32_t> data(perm.begin() + lo - n_used, perm.begin() + lo);
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                }
+            } else if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_MUL_MAT_ID + GGML_OP_ADD or GGML_OP_MUL
 struct test_mul_mat_id_fusion : public test_case {
     const ggml_type type_a;
@@ -10235,6 +10308,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat_id_pool(type_a, 64, 4, 64, 6, b, 256, n, 512));
             }
         }
+    }
+    for (int64_t n : {1, 8, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id_tiered(GGML_TYPE_IQ1_M, 384, 312, 16, 6, 256, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id_tiered(GGML_TYPE_IQ1_M, 384, 312,  1, 6, 256, n, 512));
     }
     test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_F16, 8, 0, 1, 6, true, 64, 64, 256));
     test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_F16, 8, 0, 1, 6, false, 64, 64, 256));

@@ -1409,6 +1409,17 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     std::vector<std::vector<uint32_t>>     expert_pool_bounds; // [n_layer] from the KVs
     std::vector<std::vector<llm_moe_pool>> expert_pools;       // [n_layer], filled in load_arch_tensors
 
+    // Tiered tail pool (384 GGUF, deepseek41-tiered.h): KV deepseek41.expert_tiered_pool [n_layer] names the pool of
+    // each layer that may stay on disk. Resident mode loads it as a normal pool (tiered == null); tiered mode skips
+    // its tensors and serves it from a k-slot cache. LLAMA_TIERED=auto|on|off, LLAMA_TIERED_K, see setup_tiered().
+    std::vector<uint32_t> expert_tiered_pool;
+    bool tiered_mode = false;
+    int  tiered_k    = 0;
+    std::shared_ptr<struct deepseek41_tiered> tiered;
+
+    void setup_tiered(llama_model_loader & ml);
+    void create_tiered_cache(llama_model_loader & ml);
+
     struct graph : public llama_model_deepseek4::graph {
         graph(const llama_model & model, const llm_graph_params & params);
 

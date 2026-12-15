@@ -12,8 +12,7 @@
 // LLAMA_ENGRAM_ALIGN (default 4096; 512 matches the 1 KiB windows measured on the Thor NVMe).
 // The header must name the same base checkpoint as the GGUF (deepseek41-engram-revcheck.h).
 
-#include <fcntl.h>
-#include <unistd.h>
+#include "deepseek41-pread.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -31,7 +30,7 @@ struct deepseek41_engram_rowstore {
     static constexpr uint32_t VERSION     = 1;
     static constexpr size_t   HEADER_SIZE = 4096;
 
-    int      fd         = -1;
+    deepseek41_pfile file;
     bool     direct     = false;
     size_t   align      = 4096;
     int      n_threads  = 16;
@@ -49,14 +48,13 @@ struct deepseek41_engram_rowstore {
         if (const char * e = getenv("LLAMA_ENGRAM_ALIGN"))   { align     = (size_t) std::max(512L, atol(e)); }
         if (const char * e = getenv("LLAMA_ENGRAM_THREADS")) { n_threads = std::max(1, atoi(e)); }
 
-        fd = ::open(p.c_str(), O_RDONLY | O_DIRECT);
-        direct = fd >= 0;
-        if (fd < 0) {
-            fd = ::open(p.c_str(), O_RDONLY);   // e.g. a filesystem without O_DIRECT; correct, just slower
+        // O_DIRECT where the platform and filesystem have it, else buffered (macOS: F_NOCACHE); see deepseek41-pread.h
+        try {
+            file.open(p, true);
+        } catch (const std::exception & e) {
+            throw std::runtime_error(std::string("engram rowstore: ") + e.what());
         }
-        if (fd < 0) {
-            throw std::runtime_error("engram rowstore: cannot open " + p + ": " + strerror(errno));
-        }
+        direct = file.direct;
 
         std::vector<uint8_t> hdr = read_window(0, HEADER_SIZE);
         if (memcmp(hdr.data(), MAGIC, 8) != 0) {
@@ -77,12 +75,6 @@ struct deepseek41_engram_rowstore {
         header = hdr;
         for (int i = 0; i < 256; ++i) {
             fp8_lut[i] = fp8_e4m3fn_to_f32((uint8_t) i);
-        }
-    }
-
-    ~deepseek41_engram_rowstore() {
-        if (fd >= 0) {
-            ::close(fd);
         }
     }
 
@@ -118,13 +110,13 @@ struct deepseek41_engram_rowstore {
         // aligned buffer, offset and length, as O_DIRECT requires
         const uint64_t start = off & ~(uint64_t) (align - 1);
         const size_t   span  = (size_t) (((off + len - start) + align - 1) & ~(uint64_t) (align - 1));
-        void * buf = nullptr;
-        if (posix_memalign(&buf, align, span) != 0) {
-            throw std::runtime_error("engram rowstore: posix_memalign failed");
+        void * buf = deepseek41_aligned_alloc(align, span);
+        if (buf == nullptr) {
+            throw std::runtime_error("engram rowstore: aligned alloc failed");
         }
         size_t got = 0;
         while (got < span) {
-            const ssize_t r = pread(fd, (uint8_t *) buf + got, span - got, (off_t) (start + got));
+            const int64_t r = file.pread_once((uint8_t *) buf + got, span - got, start + got);
             if (r <= 0) {
                 if (r < 0 && errno == EINTR) {
                     continue;
@@ -132,13 +124,13 @@ struct deepseek41_engram_rowstore {
                 if (got >= (off - start) + len) {
                     break;   // short read at end of file, the row itself is complete
                 }
-                free(buf);
+                deepseek41_aligned_free(buf);
                 throw std::runtime_error("engram rowstore: pread failed on " + path + ": " + strerror(errno));
             }
             got += (size_t) r;
         }
         std::vector<uint8_t> out((uint8_t *) buf + (off - start), (uint8_t *) buf + (off - start) + len);
-        free(buf);
+        deepseek41_aligned_free(buf);
         return out;
     }
 

@@ -1476,6 +1476,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (res->needs_post_compute()) {
+        ggml_backend_sched_synchronize(sched.get());
+        res->post_compute(&ubatch);
+    }
+
     ret = GGML_STATUS_SUCCESS;
 
     return res;
