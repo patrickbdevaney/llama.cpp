@@ -10,6 +10,7 @@
 // Enable with LLAMA_ENGRAM_ROWFILE_DIR=<dir> holding engram_L<layer>.v41rows; the GGUF then needs no
 // engram_embd tensors (and ignores them if present). Optional: LLAMA_ENGRAM_THREADS (default 16),
 // LLAMA_ENGRAM_ALIGN (default 4096; 512 matches the 1 KiB windows measured on the Thor NVMe).
+// The header must name the same base checkpoint as the GGUF (deepseek41-engram-revcheck.h).
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -41,6 +42,7 @@ struct deepseek41_engram_rowstore {
     uint32_t row_bytes  = 0;   // key_len + n_scales (264)
     uint64_t data_off   = 0;
     std::string path;
+    std::vector<uint8_t> header;   // raw header, for the base checkpoint check (deepseek41-engram-revcheck.h)
     float fp8_lut[256];
 
     deepseek41_engram_rowstore(const std::string & p, uint32_t expect_layer) : path(p) {
@@ -72,6 +74,7 @@ struct deepseek41_engram_rowstore {
                 n_scales == 0 || key_len % n_scales != 0 || data_off % 4096 != 0) {
             throw std::runtime_error("engram rowstore: header mismatch in " + p);
         }
+        header = hdr;
         for (int i = 0; i < 256; ++i) {
             fp8_lut[i] = fp8_e4m3fn_to_f32((uint8_t) i);
         }

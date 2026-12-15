@@ -2,6 +2,7 @@
 #include "models.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "deepseek41-engram-revcheck.h"
 #include "deepseek41-engram-rowstore.h"
 #include "deepseek41-candidates.h"
 
@@ -83,6 +84,11 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ENGRAM_KEY_LENGTH,     hparams.engram_key_length);
     ml.get_key(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, hparams.engram_max_ngram_size);
     ml.get_key(LLM_KV_ENGRAM_PAD_ID,         engram_pad_id);
+
+    ml.get_key(LLM_KV_REAP_SOURCE_REVISION, engram_source_revision, false);
+    if (ml.get_arr(LLM_KV_ENGRAM_SOURCE_SHA256, engram_source_sha256, false) && engram_source_sha256.size() != engram_n_layer) {
+        throw std::runtime_error(format("engram.source_sha256 has %zu entries, expected %u", engram_source_sha256.size(), engram_n_layer));
+    }
 
     if (hparams.engram_n_head == 0 || hparams.engram_max_ngram_size < 2) {
         throw std::runtime_error("DeepSeek-V4.1 engram needs at least one head and a 2-gram");
@@ -326,6 +332,14 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
                 if (engram_rowstore[eg]->key_len != key_len) {
                     throw std::runtime_error(format("%s has rows of %u values, the model wants %" PRId64,
                                                     path.c_str(), engram_rowstore[eg]->key_len, key_len));
+                }
+                const auto rc = deepseek41_engram_revcheck::check_env(engram_rowstore[eg]->header.data(), path, engram_source_revision,
+                        engram_source_sha256.empty() ? std::string() : engram_source_sha256[eg]);
+                if (rc.v == deepseek41_engram_revcheck::verdict::mismatch) {
+                    throw std::runtime_error(rc.msg);
+                }
+                if (rc.v != deepseek41_engram_revcheck::verdict::ok) {
+                    LLAMA_LOG_WARN("%s: %s\n", __func__, rc.msg.c_str());
                 }
                 LLAMA_LOG_INFO("%s: engram layer %d reads %s (%" PRIu64 " rows, %s)\n", __func__, i, path.c_str(),
                                engram_rowstore[eg]->n_rows, engram_rowstore[eg]->direct ? "O_DIRECT" : "buffered");

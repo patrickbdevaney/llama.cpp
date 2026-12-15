@@ -1398,6 +1398,10 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     // engram_embd tensors are then never loaded (deepseek41-engram-rowstore.h)
     std::vector<std::shared_ptr<struct deepseek41_engram_rowstore>> engram_rowstore;
 
+    // base checkpoint of the weights, checked against each row file header; empty = unknown
+    std::string              engram_source_revision;
+    std::vector<std::string> engram_source_sha256;   // [engram_n_layer]
+
     // Per-pool routed experts (thor2gguf, U312): KV deepseek41.expert_pool_count [n_layer] and
     // deepseek41.expert_pool_bounds.L = [0, hi_0, ..., n_expert]. A layer with more than one pool
     // keeps blk.L.ffn_*_exps null and runs build_moe_ffn over expert_pools[L]; a layer with one

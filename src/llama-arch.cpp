@@ -303,6 +303,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ENGRAM_TOKEN_MAP,                       "%s.engram.token_map"                       },
     { LLM_KV_ENGRAM_PAD_ID,                          "%s.engram.pad_id"                          },
     { LLM_KV_REAP_ROUTED_GAIN,                       "%s.reap.routed_gain"                       },
+    { LLM_KV_REAP_SOURCE_REVISION,                   "%s.reap.source_revision"                   },
+    { LLM_KV_ENGRAM_SOURCE_SHA256,                   "%s.engram.source_sha256"                   },
     { LLM_KV_CANDIDATE_SOURCE_LAYER,                 "%s.candidate.source_layer"                 },
     { LLM_KV_CANDIDATE_TOPK_BLOCKS,                  "%s.candidate.topk_blocks"                  },
     { LLM_KV_CANDIDATE_BLOCK_SIZE,                   "%s.candidate.block_size"                   },
