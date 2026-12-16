@@ -119,8 +119,11 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         { COMMON_CHAT_ROLE_USER, "<｜User｜>" },
     };
 
+    // DeepSeek-V4.1-1214: only template-emitted control tokens are special (encoding.py tokenize_prompt)
+    data.prompt_spans_active = common_chat_template_uses_control_spans(tmpl.source());
     data.prompt = common_chat_template_direct_apply_impl(
-        tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
+        tmpl, inputs, adjusted_messages, std::nullopt, additional_context,
+        data.prompt_spans_active ? &data.prompt_control_spans : nullptr);
     data.generation_prompt = common_chat_template_generation_prompt_impl(
         tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
     data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
@@ -136,19 +139,33 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
+        // (control, text) pieces: the markup is control, the prefilled reasoning/content is assistant text
+        std::vector<std::pair<bool, std::string>> pieces;
         if (is_v4 && msg.reasoning_content.empty()) {
-            data.generation_prompt = GEN_PROMPT + THINK_END;
+            pieces = { { true, GEN_PROMPT }, { true, THINK_END } };
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += msg.render_content();
+                pieces.push_back({ false, msg.render_content() });
             }
         } else {
-            data.generation_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
+            pieces = { { true, GEN_PROMPT }, { true, THINK_START }, { false, msg.reasoning_content } };
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += THINK_END + msg.render_content();
+                pieces.push_back({ true, THINK_END });
+                pieces.push_back({ false, msg.render_content() });
             }
         }
 
-        data.prompt += data.generation_prompt;
+        data.generation_prompt.clear();
+        for (const auto & [is_control, text] : pieces) {
+            data.generation_prompt += text;
+            if (!data.prompt_spans_active) {
+                data.prompt += text;
+            } else if (is_control) {
+                data.prompt_control_spans.emplace_back(data.prompt.size(), data.prompt.size() + text.size());
+                data.prompt += text;
+            } else {
+                common_chat_append_assistant_text(data.prompt, data.prompt_control_spans, text);
+            }
+        }
     }
 
     bool require_tools   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;

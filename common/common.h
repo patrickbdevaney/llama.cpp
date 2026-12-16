@@ -1057,6 +1057,21 @@ std::vector<llama_token> common_tokenize(
                         bool   add_special,
                         bool   parse_special = false);
 
+// tokenizes a string as ordinary text: no special, control or user-defined token is matched, no BOS/EOS
+// (llama_tokenize_ordinary; a Hugging Face tokenizer with its added tokens removed)
+std::vector<llama_token> common_tokenize_ordinary(
+    const struct llama_vocab * vocab,
+           const std::string & text);
+
+// tokenizes a prompt with known control-token spans, like DeepSeek-V4.1-1214's encoding.py tokenize_prompt:
+// each [first, second) byte range of `spans` (sorted, disjoint) must be exactly one token and gets its id, every
+// maximal run of text between them is encoded as ordinary text (common_tokenize_ordinary). No BOS/EOS is added.
+// Throws std::invalid_argument if a span is not a single token of the vocab.
+std::vector<llama_token> common_tokenize_with_control_spans(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+    const std::vector<std::pair<size_t, size_t>> & spans);
+
 // tokenizes a token into a piece, optionally renders special/control tokens
 // should work similar to Python's `tokenizer.id_to_piece`
 std::string common_token_to_piece(

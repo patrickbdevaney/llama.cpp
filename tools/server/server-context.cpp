@@ -4291,7 +4291,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (data.contains("prompt_control_spans")) {
+            // chat template with control-token spans (DeepSeek-V4.1-1214): only template control tokens are special
+            inputs.push_back(tokenize_prompt_with_control_spans(ctx_server.vocab, ctx_server.mctx, prompt.get<std::string>(),
+                                                                data.at("prompt_control_spans"), files, ctx_server.init_opt));
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -5065,7 +5069,21 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files);
-        res->ok({{ "prompt", std::move(data.at("prompt")) }});
+        json out = {{ "prompt", data.at("prompt") }};
+        if (data.contains("prompt_control_spans")) {
+            // DeepSeek-V4.1-1214: the prompt string alone does not say which control-token strings are special,
+            // so also return the spans and (text-only prompts) the tokens a chat request would use
+            out["prompt_control_spans"] = data.at("prompt_control_spans");
+            if (!queue_tasks.is_sleeping() && ctx_server.vocab != nullptr) {
+                try {
+                    out["tokens"] = tokenize_prompt_with_control_spans(ctx_server.vocab, nullptr, data.at("prompt").get<std::string>(),
+                                                                       data.at("prompt_control_spans"), {}, ctx_server.init_opt).get_text_tokens();
+                } catch (const std::exception &) {
+                    // media positions need the media files: no tokens
+                }
+            }
+        }
+        res->ok(out);
         return res;
     };
 
@@ -5519,7 +5537,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const l
 
     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
     size_t n_tokens;
-    if (mctx != nullptr) {
+    if (body_parsed.contains("prompt_control_spans")) {
+        n_tokens = tokenize_prompt_with_control_spans(vocab, mctx, prompt.get<std::string>(),
+                                                      body_parsed.at("prompt_control_spans"), files, init_opt, true).size();
+    } else if (mctx != nullptr) {
         if (!prompt.is_string()) {
             throw std::runtime_error("for mtmd, input prompt must be a string.");
         }

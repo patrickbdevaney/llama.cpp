@@ -24,12 +24,23 @@ void foreach_function(const json & tools, const std::function<void(const json &)
 void foreach_parameter(const json & function, const std::function<void(const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn);
 
 // render a template; the override arguments let a parser feed in messages, tools or context it has rewritten
+// control_spans (DeepSeek-V4.1-1214 only, see common_chat_params::prompt_control_spans): when set, receives the byte
+// ranges of the result that are control tokens emitted by the template (and grounding markers in assistant content)
 std::string common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
     const std::optional<json> & messages_override = std::nullopt,
     const std::optional<json> & tools_override = std::nullopt,
-    const std::optional<json> & additional_context = std::nullopt);
+    const std::optional<json> & additional_context = std::nullopt,
+    std::vector<std::pair<size_t, size_t>> * control_spans = nullptr);
+
+// DeepSeek-V4.1-1214 official template (DSML as a literal): its prompts are tokenized with control-token spans
+bool common_chat_template_uses_control_spans(const std::string & src);
+
+// DeepSeek-V4.1-1214 encoding.py _assistant_content: grounding markers in assistant text are control tokens.
+// Appends text to prompt and its grounding-marker spans to spans.
+void common_chat_append_assistant_text(std::string & prompt, std::vector<std::pair<size_t, size_t>> & spans,
+                                       const std::string & text);
 
 // the suffix a template appends when add_generation_prompt is set
 std::string common_chat_template_generation_prompt_impl(
