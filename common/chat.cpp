@@ -1185,7 +1185,8 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
     // The template source contains the token as a variable assignment, not as a literal in markup.
     // V3.2 names the tool call block "function_calls", V4 names it "tool_calls".
-    if (src.find("dsml_token") != std::string::npos &&
+    // DeepSeek-V4.1-1214's official template holds the token as a literal ({%- set DSML = "｜DSML｜" -%}), not dsml_token.
+    if ((src.find("dsml_token") != std::string::npos || src.find("\"｜DSML｜\"") != std::string::npos) &&
         src.find("DSML") != std::string::npos &&
         (src.find("function_calls") != std::string::npos ||
          src.find("tool_calls") != std::string::npos)) {
