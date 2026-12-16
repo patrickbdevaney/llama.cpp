@@ -1186,6 +1186,18 @@ extern "C" {
                             bool   add_special,
                             bool   parse_special);
 
+    /// @details Convert the provided text into tokens as ordinary text: the base vocabulary only, no special, control
+    ///          or user-defined token is matched (llama_tokenize with parse_special = false still matches
+    ///          user-defined tokens) and no BOS/EOS is added. Same as a Hugging Face tokenizer with its added tokens
+    ///          removed, which is how DeepSeek-V4.1-1214's tokenize_prompt encodes text outside control tokens.
+    /// @return Same convention as llama_tokenize.
+    LLAMA_API int32_t llama_tokenize_ordinary(
+        const struct llama_vocab * vocab,
+                      const char * text,
+                         int32_t   text_len,
+                     llama_token * tokens,
+                         int32_t   n_tokens_max);
+
     // Token Id -> Piece.
     // Uses the vocabulary in the provided context.
     // Does not write null terminator to the buffer.
