@@ -1,0 +1,327 @@
+# Prebuilt Linux binaries of the DeepSeek-V4.1 fork (llama-server, llama-cli, llama-mtmd-cli, llama-gguf-split).
+#
+# Triggers
+#   - push of a tag matching v41-*: builds the tagged commit and uploads the archives to the release on that tag
+#     (creates a DRAFT release if there is none). The tagged commit must contain this file, or nothing runs.
+#   - workflow_dispatch: builds an EXISTING tag given as input (e.g. v41-1214-u312, whose commit predates this file).
+#     It only uploads to the release when `publish` is ticked. GitHub lists a dispatchable workflow only when this
+#     file is on the default branch; the run uses the file from the ref you dispatch on, the source from `tag`:
+#       gh workflow run v41-release-binaries.yml --ref <branch with this file> -f tag=v41-1214-u312 [-f publish=true]
+#
+# Targets (one job each; all on GitHub-hosted runners: 4 vCPU, 16 GB RAM, 14 GB SSD guaranteed)
+#   linux-aarch64-cuda13.0  ubuntu-24.04-arm  sm_110 (Jetson AGX Thor) + sm_121a (DGX Spark)      ~40-70 min
+#   linux-x86_64-cuda13.0   ubuntu-24.04      sm_86 / sm_89 / sm_90 / sm_120a (RTX 30/40, H100, RTX 50) ~70-120 min
+#   linux-x86_64-cuda12.8   ubuntu-24.04      same archs, for drivers older than R580 (optional:
+#                                             a failure does not block the release)                ~70-120 min
+#   release                 ubuntu-24.04      SHA256SUMS + upload                                    ~2-5 min
+#   Times are cold builds (no ccache) at -j4; CUDA device code dominates and scales with the number of archs.
+#   Disk per build job: ~2-2.5 GB CUDA toolkit (apt, pinned) + ~1-2 GB build tree + ~1 GB archives, well under 14 GB.
+#
+# Every archive also runs CPU-only: GGML_BACKEND_DL loads the CUDA backend at runtime and falls back to the
+# best-matching CPU variant (GGML_CPU_ALL_VARIANTS) when no NVIDIA driver is present. No separate CPU job.
+#
+# The web UI is OFF (LLAMA_BUILD_UI=OFF, LLAMA_USE_PREBUILT_UI=OFF): the prebuilt-UI download/asset check breaks
+# builds of this fork. llama-server serves the HTTP API only.
+
+name: v41 release binaries
+
+on:
+  push:
+    tags:
+      - 'v41-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build (e.g. v41-1214-u312)'
+        required: true
+        type: string
+      publish:
+        description: 'Upload the archives to the GitHub Release on that tag (creates a draft release if none)'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: v41-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    continue-on-error: ${{ matrix.optional }}
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # CUDA 13.0.0 GA (nvcc V13.0.48, cuBLAS 13.0.0.19) == the toolkit this fork is built and gated with on Thor.
+          # Thor and Spark under CUDA 13 use the SBSA aarch64 packages (repos/ubuntu2404/sbsa), not the old L4T ones.
+          - name: linux-aarch64-cuda13.0
+            os: ubuntu-24.04-arm
+            optional: false
+            repo_arch: sbsa
+            cuda_dir: /usr/local/cuda-13.0
+            cuda_major: '13'
+            archs: '110-real;121a-real'
+            gpus: 'sm110-sm121'
+            defines: ''
+            pkgs: >-
+              cuda-nvcc-13-0=13.0.48-1 cuda-crt-13-0=13.0.48-1 libnvvm-13-0=13.0.48-1
+              libnvptxcompiler-13-0=13.0.48-1 cuda-cudart-13-0=13.0.48-1 cuda-cudart-dev-13-0=13.0.48-1
+              cuda-driver-dev-13-0=13.0.48-1 cuda-culibos-dev-13-0=13.0.39-1 cuda-cccl-13-0=13.0.50-1
+              libcublas-13-0=13.0.0.19-1 libcublas-dev-13-0=13.0.0.19-1
+              cuda-toolkit-13-0-config-common=13.0.48-1 cuda-toolkit-13-config-common=13.0.48-1
+              cuda-cuobjdump-13-0=13.0.39-1
+          - name: linux-x86_64-cuda13.0
+            os: ubuntu-24.04
+            optional: false
+            repo_arch: x86_64
+            cuda_dir: /usr/local/cuda-13.0
+            cuda_major: '13'
+            archs: '86-real;89-real;90-real;120a-real'
+            gpus: 'sm86-sm89-sm90-sm120'
+            defines: ''
+            pkgs: >-
+              cuda-nvcc-13-0=13.0.48-1 cuda-crt-13-0=13.0.48-1 libnvvm-13-0=13.0.48-1
+              libnvptxcompiler-13-0=13.0.48-1 cuda-cudart-13-0=13.0.48-1 cuda-cudart-dev-13-0=13.0.48-1
+              cuda-driver-dev-13-0=13.0.48-1 cuda-culibos-dev-13-0=13.0.39-1 cuda-cccl-13-0=13.0.50-1
+              libcublas-13-0=13.0.0.19-1 libcublas-dev-13-0=13.0.0.19-1
+              cuda-toolkit-13-0-config-common=13.0.48-1 cuda-toolkit-13-config-common=13.0.48-1
+              cuda-cuobjdump-13-0=13.0.39-1
+          # CUDA 12.8 (final 12.8 update): runs on R570+ drivers. Upstream ships the same pair (12.8 + 13.x) for x64
+          # and needs CCCL 3.2 for 12.8 (GGML_CUDA_CUB_3DOT2, fetched from github.com/nvidia/cccl at configure time).
+          - name: linux-x86_64-cuda12.8
+            os: ubuntu-24.04
+            optional: true
+            repo_arch: x86_64
+            cuda_dir: /usr/local/cuda-12.8
+            cuda_major: '12'
+            archs: '86-real;89-real;90-real;120a-real'
+            gpus: 'sm86-sm89-sm90-sm120'
+            defines: '-DGGML_CUDA_CUB_3DOT2=ON'
+            pkgs: >-
+              cuda-nvcc-12-8=12.8.93-1 cuda-crt-12-8=12.8.93-1 cuda-nvvm-12-8=12.8.93-1
+              cuda-cudart-12-8=12.8.90-1 cuda-cudart-dev-12-8=12.8.90-1 cuda-driver-dev-12-8=12.8.90-1
+              cuda-cccl-12-8=12.8.90-1 libcublas-12-8=12.8.5.5-1 libcublas-dev-12-8=12.8.5.5-1
+              cuda-toolkit-12-8-config-common=12.8.90-1 cuda-cuobjdump-12-8=12.8.90-1
+
+    env:
+      PKG: llama-${{ inputs.tag || github.ref_name }}-bin-${{ matrix.name }}-${{ matrix.gpus }}
+      CUDART_PKG: cudart-llama-${{ inputs.tag || github.ref_name }}-bin-${{ matrix.name }}
+
+    steps:
+      - name: Validate tag
+        run: |
+          [[ "$TAG" =~ ^v41-[A-Za-z0-9._-]+$ ]] || { echo "::error::tag '$TAG' does not match v41-*"; exit 1; }
+
+      - name: Clone
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Source revision
+        id: rev
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git log -1 --format='%H %s'
+
+      # The CUDA toolkit below is ~2 GB; the build tree ~1-2 GB. Free the large preinstalled SDKs anyway so the job
+      # stays inside the 14 GB guaranteed disk on either image (the arm64 image ships fewer of them).
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/julia* /usr/share/swift || true
+          df -h /
+
+      # NVIDIA network repo, exact package pins (the closure of nvcc + cudart-dev + cublas-dev + cccl + driver-dev + cuobjdump,
+      # resolved against the repo index), so a later CUDA 13.0.x update cannot slip in.
+      - name: Install CUDA toolkit and build deps
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          REPO_ARCH: ${{ matrix.repo_arch }}
+          CUDA_PKGS: ${{ matrix.pkgs }}
+        run: |
+          set -euo pipefail
+          url="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/${REPO_ARCH}/cuda-keyring_1.1-1_all.deb"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cuda-keyring.deb" "$url"
+          sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
+          sudo apt-get update -q
+          # shellcheck disable=SC2086 # CUDA_PKGS is a word list
+          sudo apt-get install -y -q --no-install-recommends $CUDA_PKGS \
+            build-essential gcc-14 g++-14 cmake ninja-build libssl-dev libgomp1 binutils
+          sudo apt-get clean
+          df -h /
+
+      - name: Configure
+        env:
+          CUDA_DIR: ${{ matrix.cuda_dir }}
+          ARCHS: ${{ matrix.archs }}
+          DEFINES: ${{ matrix.defines }}
+        run: |
+          set -euo pipefail
+          "$CUDA_DIR/bin/nvcc" --version
+          # gcc-14: GCC 13 does not know the 'sme' march feature of the armv9.2 CPU variants (as upstream release.yml)
+          export CC=gcc-14 CXX=g++-14
+          # shellcheck disable=SC2086,SC2016 # DEFINES is a word list; '$ORIGIN' is literal for the linker
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER="$CUDA_DIR/bin/nvcc" \
+            -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
+            -DCUDAToolkit_ROOT="$CUDA_DIR" \
+            -DCMAKE_CUDA_ARCHITECTURES="$ARCHS" \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            $DEFINES
+
+      # nvcc on the multi-arch template instances peaks at ~2-3.5 GB per process: cap -j by RAM as well as cores.
+      - name: Build
+        run: |
+          set -euo pipefail
+          mem_gb=$(awk '/^MemTotal/{print int($2/1048576)}' /proc/meminfo)
+          j=$(( mem_gb / 4 )); [ "$j" -lt 1 ] && j=1; [ "$j" -gt "$(nproc)" ] && j=$(nproc)
+          echo "nproc=$(nproc) mem=${mem_gb}GB -> -j $j"
+          start=$(date +%s)
+          # the ggml backends (ggml-cuda, ggml-cpu-*) are MODULE libraries that ggml depends on, so they build too
+          cmake --build build -j "$j" --target llama-server llama-cli llama-mtmd-cli llama-gguf-split
+          echo "build took $(( ($(date +%s) - start) / 60 )) min"
+          df -h /
+          du -sh build
+
+      - name: Check binaries
+        env:
+          CUDA_DIR: ${{ matrix.cuda_dir }}
+          ARCHS: ${{ matrix.archs }}
+        run: |
+          set -euo pipefail
+          cd build/bin
+          ls -la
+          for b in llama-server llama-cli llama-mtmd-cli llama-gguf-split; do
+            test -x "$b"
+            rp=$(readelf -d "$b" | grep -E 'RUNPATH|RPATH' || true)
+            # shellcheck disable=SC2016 # '$ORIGIN' is literal
+            [[ "$rp" == *'$ORIGIN'* ]] || { echo "::error::$b has no \$ORIGIN rpath"; exit 1; }
+          done
+          test -f libggml-cuda.so
+          # every requested SM must be in the fatbin (catches a silently dropped arch)
+          sms=$("$CUDA_DIR/bin/cuobjdump" --list-elf libggml-cuda.so | grep -o 'sm_[0-9]*a\?' | sort -u | tr '\n' ' ')
+          echo "SASS in libggml-cuda.so: $sms"
+          for a in ${ARCHS//;/ }; do
+            sm="sm_${a%%-*}"
+            grep -qw "$sm" <<< "$sms" || { echo "::error::$sm missing from libggml-cuda.so"; exit 1; }
+          done
+          # no GPU here: the CUDA backend fails to dlopen (no libcuda.so.1) and the CPU variant takes over
+          ./llama-server --version
+          ./llama-cli --version
+          ./llama-gguf-split --help > /dev/null
+          ldd ./llama-server | grep 'not found' && exit 1 || true
+
+      - name: Pack
+        env:
+          CUDA_DIR: ${{ matrix.cuda_dir }}
+          CUDA_MAJOR: ${{ matrix.cuda_major }}
+          ARCHS: ${{ matrix.archs }}
+          SHA: ${{ steps.rev.outputs.sha }}
+          TARGET: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/$PKG"
+          cp -a build/bin/llama-server build/bin/llama-cli build/bin/llama-mtmd-cli build/bin/llama-gguf-split "dist/$PKG/"
+          cp -a build/bin/*.so* "dist/$PKG/"
+          cp LICENSE "dist/$PKG/"
+          [ -f docs/PREBUILT.md ] && cp docs/PREBUILT.md "dist/$PKG/"
+          {
+            echo "tag:     $TAG"
+            echo "commit:  $SHA"
+            echo "target:  $TARGET"
+            echo "cuda:    $("$CUDA_DIR/bin/nvcc" --version | grep -o 'release [0-9.]*, V[0-9.]*')"
+            echo "archs:   $ARCHS"
+            echo "runner:  ${ImageOS:-?} ${ImageVersion:-?} ($(uname -m)), glibc $(ldd --version | head -1 | awk '{print $NF}')"
+            echo "url:     $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "dist/$PKG/BUILD_INFO.txt"
+          cat "dist/$PKG/BUILD_INFO.txt"
+          tar -C dist -czf "$PKG.tar.gz" "$PKG"
+          # CUDA runtime, separate as upstream does: extract into the same directory (found via the $ORIGIN rpath)
+          # when the machine has only the NVIDIA driver and no CUDA toolkit
+          mkdir -p "dist/$CUDART_PKG"
+          for l in libcudart libcublas libcublasLt; do cp -L "$CUDA_DIR/lib64/$l.so.$CUDA_MAJOR" "dist/$CUDART_PKG/"; done
+          tar -C dist -czf "$CUDART_PKG.tar.gz" "$CUDART_PKG"
+          ls -la ./*.tar.gz
+
+      - name: Upload
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ${{ env.PKG }}.tar.gz
+            ${{ env.CUDART_PKG }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  release:
+    name: release
+    needs: build
+    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.publish) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v7
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Check required targets and write SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd assets
+          ls -la
+          # the optional cuda12.8 target may be missing; the two CUDA 13.0 targets may not
+          for t in linux-aarch64-cuda13.0 linux-x86_64-cuda13.0; do
+            ls llama-"$TAG"-bin-"$t"-*.tar.gz cudart-llama-"$TAG"-bin-"$t".tar.gz > /dev/null \
+              || { echo "::error::required target $t has no archive"; exit 1; }
+          done
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload to the release on the tag
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v41-[A-Za-z0-9._-]+$ ]] || exit 1
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            notes="Prebuilt Linux binaries of the DeepSeek-V4.1 fork at $TAG. See PREBUILT.md in each archive."
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes "$notes Verify with SHA256SUMS."
+          fi
+          gh release upload "$TAG" assets/*.tar.gz assets/SHA256SUMS --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name'
