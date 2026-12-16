@@ -33,6 +33,9 @@
 
 using json = common_json;
 
+// DeepSeek V4.1 image placeholder: its template emits it (wrapped in "\n\n") for every image content block
+static const std::string DEEPSEEK_IMAGE_TOKEN = "<｜deepseek_image｜>";
+
 static std::string format_time(const std::chrono::system_clock::time_point & now, const std::string & format) {
     auto               time       = std::chrono::system_clock::to_time_t(now);
     auto               local_time = *std::localtime(&time);
@@ -1240,6 +1243,26 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         messages_to_render = &trimmed_messages;
     }
     params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps());
+    if (src.find(DEEPSEEK_IMAGE_TOKEN) != std::string::npos) {
+        // DeepSeek V4.1: images must reach the template as typed image blocks, the template joins blocks with
+        // "\n\n" around <｜deepseek_image｜> (common_chat_templates_apply swaps it back to the media marker).
+        // The generic flattening glues media markers to the text, so the model would miss those separators.
+        for (size_t i = 0; i < messages_to_render->size(); ++i) {
+            const auto & m = (*messages_to_render)[i];
+            if (!m.contains_media()) {
+                continue;
+            }
+            json parts = json::array();
+            for (const auto & part : m.content_parts) {
+                if (part.type == "media_marker") {
+                    parts.push_back({{"type", "image"}});
+                } else if (part.type == "text") {
+                    parts.push_back({{"type", "text"}, {"text", part.text}});
+                }
+            }
+            params.messages[i]["content"] = std::move(parts);
+        }
+    }
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
     params.enable_thinking       = inputs.enable_thinking;
@@ -1434,8 +1457,23 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
 common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                const struct common_chat_templates_inputs & inputs) {
     GGML_ASSERT(tmpls != nullptr);
-    return inputs.use_jinja ? common_chat_templates_apply_jinja(tmpls, inputs) :
-                              common_chat_templates_apply_legacy(tmpls, inputs);
+    if (!inputs.use_jinja) {
+        return common_chat_templates_apply_legacy(tmpls, inputs);
+    }
+    auto data = common_chat_templates_apply_jinja(tmpls, inputs);
+    // DeepSeek V4.1: put the media marker back where the template emitted an image block (see apply_jinja)
+    std::string marker;
+    for (const auto & m : inputs.messages) {
+        for (const auto & part : m.content_parts) {
+            if (part.type == "media_marker") {
+                marker = part.text;
+            }
+        }
+    }
+    if (!marker.empty() && data.prompt.find(DEEPSEEK_IMAGE_TOKEN) != std::string::npos) {
+        string_replace_all(data.prompt, DEEPSEEK_IMAGE_TOKEN, marker);
+    }
+    return data;
 }
 
 common_chat_msg common_chat_parse(const std::string &               input,
