@@ -367,6 +367,28 @@ const func_builtins & global_builtins() {
             }
             return out;
         }},
+        {"dict", [](const func_args & args) -> value {
+            // dict(mapping=None, **kwargs), as Python: copy the mapping, then set the kwargs
+            // (an existing key keeps its position, a new key is appended)
+            auto out = mk_val<value_object>();
+            bool have_mapping = false;
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    out->insert(kwarg->key, kwarg->val);
+                } else if (!have_mapping && is_val<value_object>(arg)) {
+                    for (const auto & [k, v] : arg->as_ordered_object()) {
+                        out->insert(k, v);
+                    }
+                    have_mapping = true;
+                } else if (!have_mapping && (arg->is_none() || arg->is_undefined())) {
+                    have_mapping = true;
+                } else {
+                    throw raised_exception("dict() takes at most one positional mapping argument");
+                }
+            }
+            return out;
+        }},
         {"strftime_now", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             std::string format = args.get_pos(0)->as_string().str();
