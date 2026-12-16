@@ -941,6 +941,27 @@ value call_expression::execute_impl(context & ctx) const {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
+        if (is_stmt<spread_expression>(arg_stmt)) {
+            // f(*iterable) / f(**mapping): expand into positional / keyword arguments
+            auto * spread = cast_stmt<spread_expression>(arg_stmt);
+            value v = spread->argument->execute(ctx);
+            if (spread->kwargs) {
+                if (!is_val<value_object>(v)) {
+                    throw std::runtime_error("** argument must be a mapping, got " + v->type());
+                }
+                for (const auto & [k, kv] : v->as_ordered_object()) {
+                    args.push_back(mk_val<value_kwarg>(k->as_string().str(), kv));
+                }
+            } else {
+                if (!is_val<value_array>(v)) {
+                    throw std::runtime_error("* argument must be a list, got " + v->type());
+                }
+                for (const auto & item : v->as_array()) {
+                    args.push_back(item);
+                }
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
         args.push_back(arg_val);

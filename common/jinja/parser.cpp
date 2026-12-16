@@ -475,7 +475,12 @@ private:
             if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                bool kwargs = false;
+                if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+                    ++current; // consume second * : **mapping
+                    kwargs = true;
+                }
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), kwargs);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {

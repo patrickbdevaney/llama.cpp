@@ -2,6 +2,8 @@
 #include <iostream>
 #include <random>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 
 #include "json.h"
 #include "subproc.h"
@@ -17,6 +19,8 @@
 using json = common_json;
 
 static void test_template(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect);
+static void test_template_cpp(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect);
+static void test_template_file_cases(testing & t);
 
 static void test_whitespace_control(testing & t);
 static void test_conditionals(testing & t);
@@ -65,6 +69,7 @@ int main(int argc, char *argv[]) {
     t.test("set statement", test_set_statement);
     t.test("filters", test_filters);
     t.test("literals", test_literals);
+    t.test("template file cases", test_template_file_cases);
     t.test("comments", test_comments);
     t.test("macros", test_macros);
     t.test("namespace", test_namespace);
@@ -923,6 +928,30 @@ static void test_literals(testing & t) {
         "{% set d = {'a': 1} %}{{ d.a }}",
         json::object(),
         "1"
+    );
+
+    test_template(t, "dict() with **mapping",
+        "{{ dict({'a': 1}, **{'b': 2}) | tojson }}",
+        json::object(),
+        "{\"a\": 1, \"b\": 2}"
+    );
+
+    test_template(t, "dict() with **mapping overriding a key keeps its position",
+        "{{ dict({'a': 1, 'b': 2}, **{'a': 3}) | tojson }}",
+        json::object(),
+        "{\"a\": 3, \"b\": 2}"
+    );
+
+    test_template(t, "**mapping built in a loop (DeepSeek-V4.1-1214 render_tools)",
+        "{% set s = namespace(d={}) %}{% for k, v in fn.items() if k != 'namespace' %}{% set s.d = dict(s.d, **{k: v}) %}{% endfor %}{{ dict(s.d, name='x.' ~ fn.name) | tojson }}",
+        {{"fn", {{"name", "f"}, {"namespace", "x"}, {"parameters", {{"type", "object"}}}}}},
+        "{\"name\": \"x.f\", \"parameters\": {\"type\": \"object\"}}"
+    );
+
+    test_template(t, "macro call with *list",
+        "{% macro f(x, y) %}{{ x }}-{{ y }}{% endmacro %}{{ f(*[1, 2]) }}",
+        json::object(),
+        "1-2"
     );
 
     test_template(t, "integer|abs",
@@ -2165,6 +2194,28 @@ static void test_string_parts(testing & t) {
         }
     });
 
+}
+
+// Optional real-template cross-check: JINJA_TEMPLATE_FILE=<template> JINJA_CASES_FILE=<jsonl of {"vars":..,"expect":..}>
+// (expected output rendered by transformers' chat-template renderer). Skipped when unset.
+static void test_template_file_cases(testing & t) {
+    const char * tf = std::getenv("JINJA_TEMPLATE_FILE");
+    const char * cf = std::getenv("JINJA_CASES_FILE");
+    if (!tf || !cf) {
+        return;
+    }
+    std::ifstream tin(tf);
+    std::string tmpl((std::istreambuf_iterator<char>(tin)), std::istreambuf_iterator<char>());
+    std::ifstream cin(cf);
+    std::string line;
+    int i = 0;
+    while (std::getline(cin, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        json c = json::parse(line);
+        test_template_cpp(t, "template file case " + std::to_string(i++), tmpl, c.at("vars"), c.at("expect").get<std::string>());
+    }
 }
 
 static void test_template_cpp(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect) {
