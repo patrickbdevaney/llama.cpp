@@ -232,6 +232,34 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
     return output;
 }
 
+// true if val holds a string (value or object key) with an input-marked part
+static bool contains_input_string(const value & val, int depth = 0) {
+    if (depth > 512) {
+        throw std::runtime_error("value is nested too deeply");
+    }
+    const auto has_input = [](const string & s) {
+        return std::any_of(s.parts.begin(), s.parts.end(), [](const string_part & p) { return p.is_input; });
+    };
+    if (is_val<value_string>(val)) {
+        return has_input(val->as_string());
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            if (contains_input_string(item, depth + 1)) {
+                return true;
+            }
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & pair : val->as_ordered_object()) {
+            if ((is_val<value_string>(pair.first) && has_input(pair.first->as_string())) ||
+                contains_input_string(pair.second, depth + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -258,7 +286,12 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    auto res = mk_val<value_string>(json_str);
+    // serialized data, never markup: input text anywhere inside makes the whole result input
+    if (contains_input_string(args.get_pos(0))) {
+        res->mark_input();
+    }
+    return res;
 }
 
 template<bool is_reject>
@@ -704,7 +737,9 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
                 token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                auto item = mk_val<value_string>(token);
+                item->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+                result->push_back(std::move(item));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
@@ -731,7 +766,9 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
                 token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                auto item = mk_val<value_string>(token);
+                item->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+                result->push_back(std::move(item));
                 str.erase(pos);
                 --maxsplit;
             }
@@ -1049,8 +1086,9 @@ const func_builtins & value_array_t::get_builtins() const {
                 throw raised_exception("join() attribute must be string or integer");
             }
             const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            // join is a concatenation, like ~: every item and the delimiter keep the input marks of their parts
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            auto result = mk_val<value_string>();
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1063,12 +1101,12 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                result->val_str.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    result->val_str.append(delim);
                 }
             }
-            return mk_val<value_string>(result);
+            return result;
         }},
         {"string", [](const func_args & args) -> value {
             args.ensure_vals<value_array>();
@@ -1401,7 +1439,11 @@ static value from_json(const common_json & j, bool mark_input) {
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark_input));
+            auto key = mk_val<value_string>(it.key());
+            if (mark_input) {
+                key->mark_input();
+            }
+            obj->insert(key, from_json(it.value(), mark_input));
         }
         return obj;
     } else {

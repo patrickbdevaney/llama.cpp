@@ -280,6 +280,13 @@ struct common_chat_params {
     std::vector<std::string>            additional_stops;
     std::string                         parser;
     common_chat_msg_delimiters          message_delimiters;
+
+    // DeepSeek-V4.1-1214 (encoding.py _Prompt + tokenize_prompt): only control tokens emitted by the template are
+    // special. When prompt_spans_active, tokenize prompt with common_tokenize_with_control_spans: each [first, second)
+    // byte range of prompt_control_spans is one control token, all other text is ordinary (a "<think>" or
+    // "<｜User｜>" typed by the user stays text). A span whose text is the request's media marker is a media position.
+    bool                                prompt_spans_active = false;
+    std::vector<std::pair<size_t, size_t>> prompt_control_spans;
 };
 
 // per-message parsing syntax

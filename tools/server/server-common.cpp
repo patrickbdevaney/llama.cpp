@@ -969,6 +969,88 @@ server_tokens process_mtmd_prompt(
     return result;
 }
 
+server_tokens tokenize_prompt_with_control_spans(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const std::string & prompt,
+        const json & spans_json,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    std::vector<std::pair<size_t, size_t>> spans;
+    for (const auto & s : spans_json) {
+        spans.emplace_back(s.at(0).get<size_t>(), s.at(1).get<size_t>());
+    }
+
+    // split at media spans; the text pieces between them keep their own control spans
+    const std::string marker = get_media_marker();
+    struct piece {
+        size_t first = 0;
+        size_t last  = 0;
+        std::vector<std::pair<size_t, size_t>> spans; // relative to first
+    };
+    std::vector<piece> pieces(1);
+    for (const auto & [first, second] : spans) {
+        if (first < pieces.back().first || second < first || second > prompt.size()) {
+            throw std::invalid_argument("invalid prompt control spans");
+        }
+        if (prompt.compare(first, second - first, marker) == 0) {
+            pieces.back().last = first;
+            pieces.push_back({ second, 0, {} });
+        } else {
+            pieces.back().spans.emplace_back(first - pieces.back().first, second - pieces.back().first);
+        }
+    }
+    pieces.back().last = prompt.size();
+
+    const size_t n_media = pieces.size() - 1;
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+    if (n_media > 0 && mctx == nullptr) {
+        throw std::runtime_error("Multimodal data provided, but model does not support multimodal requests.");
+    }
+
+    // BOS and EOS go around the whole sequence (same as tokenize_mixed / mtmd_tokenize with add_special)
+    server_tokens result(llama_tokens(), mctx != nullptr);
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    if (llama_vocab_get_add_bos(vocab)) {
+        result.push_back(llama_vocab_bos(vocab));
+    }
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const auto & p = pieces[i];
+        for (auto tok : common_tokenize_with_control_spans(vocab, prompt.substr(p.first, p.last - p.first), p.spans)) {
+            result.push_back(tok);
+        }
+        if (i + 1 == pieces.size()) {
+            break;
+        }
+        auto out = mtmd_helper_bitmap_init_from_buf(mctx, files[i].data(), files[i].size(), is_placeholder, init_opt);
+        if (!out.bitmap) {
+            throw std::runtime_error("Failed to load image or audio file");
+        }
+        bitmaps.entries.emplace_back(out.bitmap);
+        if (out.video_ctx) {
+            videos.emplace_back(out.video_ctx);
+        }
+        mtmd_input_part part = { nullptr, bitmaps.entries.back().ptr.get() };
+        const mtmd_input_part * part_ptr = &part;
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), &part_ptr, 1, /* add_special */ false) != 0) {
+            throw std::runtime_error("Failed to tokenize prompt");
+        }
+        for (size_t c = 0; c < chunks.size(); ++c) {
+            result.push_back(chunks[c]);
+        }
+    }
+    if (llama_vocab_get_add_eos(vocab)) {
+        result.push_back(llama_vocab_eos(vocab));
+    }
+    return result;
+}
+
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
  * use tokenize_input_prompts() if the input could be an array.
@@ -1361,6 +1443,13 @@ json oaicompat_chat_params_parse(
 
     llama_params["chat_format"] = static_cast<int>(chat_params.format);
     llama_params["prompt"]      = chat_params.prompt;
+    if (chat_params.prompt_spans_active) {
+        json spans = json::array();
+        for (const auto & [first, second] : chat_params.prompt_control_spans) {
+            spans.push_back(json::array({ first, second }));
+        }
+        llama_params["prompt_control_spans"] = std::move(spans);
+    }
     if (!chat_params.grammar.empty()) {
         llama_params["grammar"]      = chat_params.grammar;
         llama_params["grammar_type"] = std::string("tool_calls");

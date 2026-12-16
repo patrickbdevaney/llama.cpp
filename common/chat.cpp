@@ -905,12 +905,162 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
     throw std::runtime_error("Unknown reasoning format: " + format);
 }
 
+// DeepSeek-V4.1-1214 encoding.py renders these with _special(): they are control tokens only where the template
+// emits them. The same text in user, system or tool input is ordinary text (tokenize_prompt).
+static const std::vector<std::string> & dsv41_control_tokens() {
+    static const std::vector<std::string> tokens = {
+        "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<think>", "</think>", "｜DSML｜",
+        "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<｜latest_reminder｜>", DEEPSEEK_IMAGE_TOKEN,
+        "<｜action｜>", "<｜query｜>", "<｜authority｜>", "<｜domain｜>", "<｜title｜>", "<｜read_url｜>",
+    };
+    return tokens;
+}
+
+// encoding.py _GROUNDING_TOKENS: control tokens in assistant content, reasoning and tool call arguments only
+static const std::vector<std::string> & dsv41_grounding_tokens() {
+    static const std::vector<std::string> tokens = {
+        "<｜/polygon｜>", "<｜polygon｜>", "<｜/point｜>", "<｜point｜>",
+        "<｜/box｜>",     "<｜box｜>",     "<｜/ref｜>",   "<｜ref｜>",
+    };
+    return tokens;
+}
+
+bool common_chat_template_uses_control_spans(const std::string & src) {
+    return src.find("set DSML = \"｜DSML｜\"") != std::string::npos && src.find("\" calls>") != std::string::npos;
+}
+
+void common_chat_append_assistant_text(std::string & prompt, std::vector<std::pair<size_t, size_t>> & spans,
+                                       const std::string & text) {
+    const auto & grounding = dsv41_grounding_tokens();
+    for (size_t i = 0; i < text.size();) {
+        bool matched = false;
+        for (const auto & g : grounding) {
+            if (text.compare(i, g.size(), g) == 0) {
+                spans.emplace_back(prompt.size(), prompt.size() + g.size());
+                prompt += g;
+                i += g.size();
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            prompt += text[i++];
+        }
+    }
+}
+
+// grounding markers in assistant fields become "<tag>_<A-H>_" before rendering, so they can be found again in the
+// rendered prompt and marked as control tokens; the tag occurs nowhere in the input or the template
+static std::string dsv41_grounding_sentinel(const std::string & tag, size_t i) {
+    return tag + "_" + static_cast<char>('A' + i) + "_";
+}
+
+static void dsv41_escape_grounding(json & j, const std::string & tag) {
+    const auto & grounding = dsv41_grounding_tokens();
+    const auto escape = [&](std::string s) {
+        for (size_t i = 0; i < grounding.size(); ++i) {
+            string_replace_all(s, grounding[i], dsv41_grounding_sentinel(tag, i));
+        }
+        return s;
+    };
+    if (j.is_string()) {
+        j = escape(j.get<std::string>());
+    } else if (j.is_array()) {
+        for (auto & item : j) {
+            dsv41_escape_grounding(item, tag);
+        }
+    } else if (j.is_object()) {
+        json out = json::object();
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            json val = it.value();
+            dsv41_escape_grounding(val, tag);
+            out[escape(it.key())] = std::move(val);
+        }
+        j = std::move(out);
+    }
+}
+
+static std::string dsv41_escape_assistant_grounding(json & messages, const std::string & template_src) {
+    const std::string dump = messages.dump();
+    std::string tag;
+    for (int k = 0;; ++k) {
+        tag = "DSV41GROUNDING" + std::to_string(k) + "X";
+        if (dump.find(tag) == std::string::npos && template_src.find(tag) == std::string::npos) {
+            break;
+        }
+    }
+    if (!messages.is_array()) {
+        return tag;
+    }
+    for (auto & msg : messages) {
+        if (!msg.is_object() || msg.value("role", "") != "assistant") {
+            continue;
+        }
+        for (const char * field : { "content", "reasoning_content", "thinking" }) {
+            if (msg.contains(field)) {
+                dsv41_escape_grounding(msg[field], tag);
+            }
+        }
+        if (msg.contains("tool_calls") && msg.at("tool_calls").is_array()) {
+            for (auto & tc : msg["tool_calls"]) {
+                if (tc.is_object() && tc.contains("function") && tc["function"].is_object() &&
+                        tc["function"].contains("arguments")) {
+                    dsv41_escape_grounding(tc["function"]["arguments"], tag);
+                }
+            }
+        }
+    }
+    return tag;
+}
+
+// text (with a per-byte input mark) -> prompt + control spans: grounding sentinels become their markers (control),
+// and a control token whose bytes all come from the template (not input) is control; everything else is ordinary
+static std::string dsv41_collect_control_spans(const std::string & text, const std::vector<bool> & is_input,
+                                               const std::string & tag,
+                                               std::vector<std::pair<size_t, size_t>> & spans) {
+    const auto & controls  = dsv41_control_tokens();
+    const auto & grounding = dsv41_grounding_tokens();
+    std::string out;
+    out.reserve(text.size());
+    spans.clear();
+    for (size_t i = 0; i < text.size();) {
+        if (!tag.empty() && text.compare(i, tag.size(), tag) == 0 && i + tag.size() + 3 <= text.size() &&
+                text[i + tag.size()] == '_' && text[i + tag.size() + 2] == '_') {
+            const size_t g = static_cast<unsigned char>(text[i + tag.size() + 1]) - 'A';
+            if (g < grounding.size()) {
+                spans.emplace_back(out.size(), out.size() + grounding[g].size());
+                out += grounding[g];
+                i += tag.size() + 3;
+                continue;
+            }
+        }
+        bool matched = false;
+        if (!is_input[i]) {
+            for (const auto & c : controls) {
+                if (text.compare(i, c.size(), c) == 0 &&
+                        std::none_of(is_input.begin() + i, is_input.begin() + i + c.size(), [](bool b) { return b; })) {
+                    spans.emplace_back(out.size(), out.size() + c.size());
+                    out += c;
+                    i += c.size();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            out += text[i++];
+        }
+    }
+    return out;
+}
+
 std::string common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
     const std::optional<json> & messages_override,
     const std::optional<json> & tools_override,
-    const std::optional<json> & additional_context) {
+    const std::optional<json> & additional_context,
+    std::vector<std::pair<size_t, size_t>> * control_spans) {
     jinja::context ctx(tmpl.source());
 
     // messages_override is already built for this template, do not touch its content parts
@@ -949,7 +1099,13 @@ std::string common_chat_template_direct_apply_impl(
         jinja::caps_apply_reasoning_effort(ctx, reasoning_effort);
     }
 
-    jinja::global_from_json(ctx, inp, inputs.mark_input);
+    std::string grounding_tag;
+    if (control_spans != nullptr) {
+        grounding_tag = dsv41_escape_assistant_grounding(inp["messages"], tmpl.source());
+    }
+
+    // control spans need the input marks of the rendered parts
+    jinja::global_from_json(ctx, inp, control_spans != nullptr || inputs.mark_input);
 
     // render
     jinja::runtime runtime(ctx);
@@ -958,12 +1114,29 @@ std::string common_chat_template_direct_apply_impl(
 
     std::string result = parts->as_string().str();
 
+    std::vector<bool> is_input;
+    if (control_spans != nullptr) {
+        is_input.reserve(result.size());
+        for (const auto & part : parts->val_str.parts) {
+            is_input.insert(is_input.end(), part.val.size(), part.is_input);
+        }
+    }
+
     // TODO: improve this later
     if (inputs.add_bos && string_starts_with(result, tmpl.bos_token())) {
         result = result.substr(tmpl.bos_token().size());
+        if (control_spans != nullptr) {
+            is_input.erase(is_input.begin(), is_input.begin() + tmpl.bos_token().size());
+        }
     }
     if (inputs.add_eos && string_ends_with(result, tmpl.eos_token())) {
         result = result.substr(0, result.size() - tmpl.eos_token().size());
+        if (control_spans != nullptr) {
+            is_input.resize(result.size());
+        }
+    }
+    if (control_spans != nullptr) {
+        result = dsv41_collect_control_spans(result, is_input, grounding_tag, *control_spans);
     }
     return result;
 }
@@ -1472,7 +1645,26 @@ common_chat_params common_chat_templates_apply(const struct common_chat_template
         }
     }
     if (!marker.empty() && data.prompt.find(DEEPSEEK_IMAGE_TOKEN) != std::string::npos) {
-        string_replace_all(data.prompt, DEEPSEEK_IMAGE_TOKEN, marker);
+        if (data.prompt_spans_active) {
+            // only template-emitted image blocks (control spans) become media; the span now covers the marker
+            std::string prompt;
+            size_t cursor = 0;
+            for (auto & span : data.prompt_control_spans) {
+                prompt.append(data.prompt, cursor, span.first - cursor);
+                const size_t first = prompt.size();
+                if (data.prompt.compare(span.first, span.second - span.first, DEEPSEEK_IMAGE_TOKEN) == 0) {
+                    prompt += marker;
+                } else {
+                    prompt.append(data.prompt, span.first, span.second - span.first);
+                }
+                cursor = span.second;
+                span = { first, prompt.size() };
+            }
+            prompt.append(data.prompt, cursor, std::string::npos);
+            data.prompt = std::move(prompt);
+        } else {
+            string_replace_all(data.prompt, DEEPSEEK_IMAGE_TOKEN, marker);
+        }
     }
     return data;
 }

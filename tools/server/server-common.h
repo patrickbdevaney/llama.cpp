@@ -279,6 +279,18 @@ server_tokens process_mtmd_prompt(
                                         const mtmd_helper_init_opt & init_opt,
                                         bool is_placeholder = false);
 
+// tokenize a chat prompt that carries control-token spans (common_chat_params::prompt_control_spans, DeepSeek-V4.1-1214):
+// spans are single control tokens, all other text is ordinary text; a span whose text is the media marker is replaced
+// by the next media file (mctx required then). Throws if the media count does not match the files.
+server_tokens tokenize_prompt_with_control_spans(
+                                        const llama_vocab * vocab,
+                                        mtmd_context * mctx,
+                                        const std::string & prompt,
+                                        const json & spans,
+                                        const std::vector<raw_buffer> & files,
+                                        const mtmd_helper_init_opt & init_opt,
+                                        bool is_placeholder = false);
+
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
  * this supports these cases:

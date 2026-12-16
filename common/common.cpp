@@ -1889,6 +1889,54 @@ std::vector<llama_token> common_tokenize(
     return result;
 }
 
+std::vector<llama_token> common_tokenize_ordinary(
+    const struct llama_vocab * vocab,
+           const std::string & text) {
+    int n_tokens = text.length();
+    std::vector<llama_token> result(n_tokens);
+    n_tokens = llama_tokenize_ordinary(vocab, text.data(), text.length(), result.data(), result.size());
+    if (n_tokens == std::numeric_limits<int32_t>::min()) {
+        throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
+    }
+    if (n_tokens < 0) {
+        result.resize(-n_tokens);
+        int check = llama_tokenize_ordinary(vocab, text.data(), text.length(), result.data(), result.size());
+        GGML_ASSERT(check == -n_tokens);
+    } else {
+        result.resize(n_tokens);
+    }
+    return result;
+}
+
+std::vector<llama_token> common_tokenize_with_control_spans(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+    const std::vector<std::pair<size_t, size_t>> & spans) {
+    std::vector<llama_token> result;
+    size_t cursor = 0;
+    const auto add_ordinary = [&](size_t end) {
+        if (end > cursor) {
+            const auto ids = common_tokenize_ordinary(vocab, text.substr(cursor, end - cursor));
+            result.insert(result.end(), ids.begin(), ids.end());
+        }
+    };
+    for (const auto & [first, second] : spans) {
+        if (first < cursor || second <= first || second > text.size()) {
+            throw std::invalid_argument("control-token spans must be sorted, disjoint and inside the prompt");
+        }
+        add_ordinary(first);
+        const std::string piece = text.substr(first, second - first);
+        const auto ids = common_tokenize(vocab, piece, /* add_special */ false, /* parse_special */ true);
+        if (ids.size() != 1 || common_token_to_piece(vocab, ids[0], /* special */ true) != piece) {
+            throw std::invalid_argument("the vocab does not define the control token '" + piece + "'");
+        }
+        result.push_back(ids[0]);
+        cursor = second;
+    }
+    add_ordinary(text.size());
+    return result;
+}
+
 std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
