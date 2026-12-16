@@ -175,6 +175,9 @@ struct llama_vocab {
                          bool   add_special,
                          bool   parse_special = false) const;
 
+    // ordinary text only: no special, control or user-defined token is matched, no BOS/EOS is added
+    std::vector<llama_token> tokenize_ordinary(const std::string & raw_text) const;
+
     // does not write null-terminator to buf
     int32_t token_to_piece(
                   llama_token   token,
