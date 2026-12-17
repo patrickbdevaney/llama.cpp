@@ -5329,7 +5329,7 @@ struct test_mul_mat_id_tiered : public test_case {
                     sm[e] = (float) (rng() % n_slots);
                 }
                 ggml_backend_tensor_set(t, sm.data(), 0, sm.size() * sizeof(float));
-            } else if (t->type == GGML_TYPE_I32) {
+            } else if (t->type == GGML_TYPE_I32 && strcmp(t->name, "ids") == 0) {
                 std::vector<int32_t> perm(n_global);
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     for (int i = 0; i < n_global; i++) {
