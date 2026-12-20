@@ -899,6 +899,27 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
 
+// On integrated devices one very large cudaMalloc can transiently take far more system memory than it
+// asks for (Jetson Thor: a 98.7 GiB weight buffer drove MemAvailable from 117 GiB to ~1 GiB instead of
+// ~14, and the call cannot be interrupted). 2 GiB pieces do not overshoot. Discrete GPUs are unchanged.
+// GGML_CUDA_MAX_BUFFER_MIB overrides; 0 = no limit.
+static size_t ggml_backend_cuda_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+    static const long long env_mib = [] {
+        const char * e = getenv("GGML_CUDA_MAX_BUFFER_MIB");
+        return e ? atoll(e) : -1LL;
+    }();
+    if (env_mib >= 0) {
+        return env_mib == 0 ? SIZE_MAX : (size_t) env_mib << 20;
+    }
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, buft_ctx->device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return SIZE_MAX;
+    }
+    return integrated ? (size_t) 2048 << 20 : SIZE_MAX;
+}
+
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     return 128;
 
@@ -928,7 +949,7 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface 
     /* .get_name         = */ ggml_backend_cuda_buffer_type_get_name,
     /* .alloc_buffer     = */ ggml_backend_cuda_buffer_type_alloc_buffer,
     /* .get_alignment    = */ ggml_backend_cuda_buffer_type_get_alignment,
-    /* .get_max_size     = */ NULL, // defaults to SIZE_MAX
+    /* .get_max_size     = */ ggml_backend_cuda_buffer_type_get_max_size,
     /* .get_alloc_size   = */ ggml_backend_cuda_buffer_type_get_alloc_size,
     /* .is_host          = */ NULL,
 };

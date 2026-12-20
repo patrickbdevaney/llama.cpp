@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -1012,16 +1013,45 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
             idx_w->ne[0], idx_w->ne[1]/n_stream, idx_w->ne[2], n_stream,
             idx_w->nb[1], idx_w->nb[2]/n_stream, idx_w->nb[3]/n_stream, 0);
 
-    idx_q = ggml_permute(ctx0, idx_q, 0, 2, 1, 3);
-    idx_k = ggml_permute(ctx0, idx_k, 0, 2, 1, 3);
+    // score = sum_h w[t,h] * relu(q[t,h] . k[c]). The per-head product is [n_comp, nt, n_head] f32
+    // before the head sum: 13 GiB at 200K ctx (100K compressed rows) x ubatch 512 x 64 heads, which
+    // sched_reserve sized at load and Thor could not hold. Above LLAMA_DSV41_IDX_CHUNK_MIB (default
+    // 1024) the query tokens go through in chunks, concatenated to the same [n_comp, nt] score.
+    // Chunks are multiples of 32 rows and a short tail joins the last one: the CUDA backend switches to
+    // another mat-mul kernel at <= 16 columns, which rounds differently (~2e-3) and changes top-k picks.
+    ggml_tensor * idx_k_p = ggml_permute(ctx0, idx_k, 0, 2, 1, 3);
+    auto score_rows = [&](ggml_tensor * q, ggml_tensor * w) {
+        ggml_tensor * s = ggml_mul_mat(ctx0, idx_k_p, ggml_permute(ctx0, q, 0, 2, 1, 3));
+        s = dsv41_swap02(ctx0, s);
+        s = ggml_relu(ctx0, s);
+        s = ggml_mul(ctx0, s, w);
+        s = ggml_sum_rows(ctx0, s);
+        return dsv41_swap02(ctx0, s);
+    };
+    static const int64_t chunk_bytes = [] {
+        const char * e = getenv("LLAMA_DSV41_IDX_CHUNK_MIB");
+        const int64_t mib = e ? atoll(e) : 1024;
+        return (mib > 0 ? mib : 1024) << 20;
+    }();
+    const int64_t nt_s      = idx_q->ne[2];
+    const int64_t row_bytes = n_comp * n_idx_head * (int64_t) sizeof(float);
+    const int64_t ct_min    = 32;
+    const int64_t ct        = std::max(ct_min, chunk_bytes / row_bytes / ct_min * ct_min);
 
-    ggml_tensor * score = ggml_mul_mat(ctx0, idx_k, idx_q);
-    score = dsv41_swap02(ctx0, score);
-
-    score = ggml_relu(ctx0, score);
-    score = ggml_mul(ctx0, score, idx_w);
-    score = ggml_sum_rows(ctx0, score);
-    score = dsv41_swap02(ctx0, score);
+    ggml_tensor * score = nullptr;
+    if (n_stream != 1 || ct >= nt_s) {
+        score = score_rows(idx_q, idx_w);
+    } else {
+        for (int64_t t0 = 0, n = 0; t0 < nt_s; t0 += n) {
+            n = nt_s - t0 < ct + ct_min ? nt_s - t0 : ct;
+            ggml_tensor * q = ggml_view_4d(ctx0, idx_q, idx_q->ne[0], idx_q->ne[1], n, 1,
+                    idx_q->nb[1], idx_q->nb[2], idx_q->nb[3], t0*idx_q->nb[2]);
+            ggml_tensor * w = ggml_view_4d(ctx0, idx_w, idx_w->ne[0], n, idx_w->ne[2], 1,
+                    idx_w->nb[1], idx_w->nb[2], idx_w->nb[3], t0*idx_w->nb[1]);
+            ggml_tensor * s = score_rows(q, w);
+            score = score ? ggml_concat(ctx0, score, s, 1) : s;
+        }
+    }
 
     // the attention mask is F16 when flash attention is on, and this score is F32. the mask only
     // ever holds 0 or -inf, so widening it is exact.
