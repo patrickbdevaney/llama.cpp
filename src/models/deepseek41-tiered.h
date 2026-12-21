@@ -9,6 +9,12 @@
 // history, never on I/O timing (strict clock, one forward of delay, as the CUDA engine's ASYNC lazy fill).
 //
 // Environment: LLAMA_TIERED_IO_THREADS (8), LLAMA_TIERED_STAGING_MB (256), LLAMA_TIERED_STATS=path (JSON line at exit).
+//
+// Merged span (LLAMA_TIERED_SPAN=merge, see llama_model_deepseek41::setup_tiered): a layer whose pool before the tail
+// has the tail's ggml types is served as ONE tiered span [lo_prev, n_expert): the previous pool is not loaded, its
+// experts come from the GGUF like tail experts (a second source tensor per projection), the cache has its own k, and
+// it starts warm with the previous pool's experts. Each expert is read from exactly one source slice, so the cached
+// bytes are the bytes the resident pool would have held.
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -16,6 +22,7 @@
 #include "deepseek41-pread.h"
 #include "deepseek41-tiered-policy.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -40,22 +47,32 @@ struct deepseek41_tiered {
         std::string err;
     };
 
+    // one source tensor set of a tiered span (the tail pool, plus the previous pool when merged)
+    struct source {
+        int lo = 0;                            // first span-local row of this source
+        int n  = 0;                            // experts in this source
+        uint64_t off[N_PROJ] = {};             // file offset of the source tensor of each projection
+        int file[N_PROJ] = {};                 // index into files, per projection
+        bool direct = false;                   // all offsets and sizes 4 KiB aligned (direct fd used when open)
+    };
+
     struct layer {
         int il   = -1;
-        int pool = -1;                         // index of the tail pool in the layer's pool list
-        int lo   = 0;                          // first tail row (= resident count)
-        int n_tail = 0;
+        int pool = -1;                         // index of the tiered pool in the layer's (final) pool list
+        int lo   = 0;                          // first tiered row (= resident count)
+        int n_tail = 0;                        // rows in the tiered span
+        int k = 0;                             // cache slots of this layer
+        bool merged = false;                   // the span includes the previous pool (LLAMA_TIERED_SPAN=merge)
         ggml_tensor * cache[N_PROJ] = {};      // [.., .., k] slot cache (null when k == 0)
-        uint64_t off[N_PROJ]  = {};            // file offset of the tail tensor
-        size_t   part[N_PROJ] = {};            // bytes of one expert slice
-        int file = 0;                          // index into files
-        bool direct = false;                   // all offsets and sizes 4 KiB aligned and the direct fd is open
+        size_t   part[N_PROJ] = {};            // bytes of one expert slice (equal in every source)
+        std::vector<source>  srcs;             // ascending lo, covering [0, n_tail)
+        std::vector<uint8_t> src_of;           // [n_tail] span-local row -> index into srcs
         deepseek41_tiered_lru lru;
         std::vector<std::shared_ptr<job>> pending;   // fetches of the last plan, commit order
     };
 
-    int k = 0;
-    bool fixed = false;                        // k == n_tail: every tail expert cached at load, never changes
+    int k = 0;                                 // max cache slots over the tiered layers (0: no layer caches)
+    bool fixed = false;                        // every layer k == n_tail: every tiered expert cached at load, never changes
     int n_expert = 0;
     std::vector<layer> layers;                 // tiered layers, ascending il
     std::vector<int> layer_of;                 // [n_layer] index into layers or -1
@@ -152,12 +169,16 @@ struct deepseek41_tiered {
         ring_free.clear();
     }
 
-    // synchronous read of tail expert j of layer li into buf (load-time warm fill and the worker path)
+    // synchronous read of span-local expert j of layer li into buf (load-time warm fill and the worker path):
+    // slice (j - src.lo) of the source tensor that holds row j, for each projection
     void read_expert(const layer & ly, int j, uint8_t * buf) const {
+        const source & sr = ly.srcs[ly.src_of[j]];
+        const uint64_t jl = (uint64_t) (j - sr.lo);
         size_t o = 0;
         for (int p = 0; p < N_PROJ; ++p) {
-            const uint64_t at = ly.off[p] + (uint64_t) j * ly.part[p];
-            const deepseek41_pfile & f = ly.direct && files_direct[ly.file].fd >= 0 ? files_direct[ly.file] : files_buf[ly.file];
+            const int fi = sr.file[p];
+            const deepseek41_pfile & f = sr.direct && files_direct[fi].fd >= 0 ? files_direct[fi] : files_buf[fi];
+            const uint64_t at = sr.off[p] + jl * ly.part[p];
             f.pread_full(buf + o, ly.part[p], at);
             o += ly.part[p];
         }
@@ -181,19 +202,30 @@ struct deepseek41_tiered {
         if (buf == nullptr) {
             throw std::runtime_error("tiered: warm fill alloc failed");
         }
+        long total = 0;
         try {
             for (auto & ly : layers) {
                 for (int j = 0; j < ly.n_tail; ++j) {
                     read_expert(ly, j, buf);
                     upload(ly, j, buf);
                 }
+                total += (long) (rec_bytes(ly) * (size_t) ly.n_tail);
             }
         } catch (...) {
             deepseek41_aligned_free(buf);
             throw;
         }
         deepseek41_aligned_free(buf);
-        bytes_read += (long) (rec * layers.size() * (size_t) layers[0].n_tail);
+        bytes_read += total;
+    }
+
+    // load-time warm start of layer li (after start()): put rows into free slots, read through the fetch threads;
+    // the caller lands them with commit(false)
+    void preload(int li, const std::vector<int> & rows) {
+        layer & ly = layers[li];
+        fetch_tmp.clear();
+        ly.lru.preload(rows, fetch_tmp);
+        enqueue(li, ly);
     }
 
     // ------------------------------------------------------------------ per forward
@@ -203,6 +235,10 @@ struct deepseek41_tiered {
         fetch_tmp.clear();
         evict_tmp.clear();
         ly.lru.on_forward(req, R, topk, fetch_tmp, evict_tmp);
+        enqueue(li, ly);
+    }
+
+    void enqueue(int li, layer & ly) {
         if (fetch_tmp.empty()) {
             return;
         }
@@ -216,8 +252,8 @@ struct deepseek41_tiered {
         cv.notify_all();
     }
 
-    // before a compute: land every pending fetch, in plan order
-    void commit() {
+    // before a compute: land every pending fetch, in plan order (count = false: load-time preload, not a forward)
+    void commit(bool count = true) {
         const auto t0 = std::chrono::steady_clock::now();
         bool any = false;
         for (auto & ly : layers) {
@@ -239,6 +275,9 @@ struct deepseek41_tiered {
                 cv.notify_all();
             }
             ly.pending.clear();
+        }
+        if (!count) {
+            return;
         }
         if (any) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -281,13 +320,49 @@ struct deepseek41_tiered {
             sum += v;
         }
         char b[1024];
-        snprintf(b, sizeof(b),
+        int n = snprintf(b, sizeof(b),
                  "{\"k\": %d, \"fixed\": %s, \"layers\": %zu, \"forwards\": %ld, \"rows_layer_sum\": %ld, \"req_tail\": %ld, "
                  "\"hits\": %ld, \"fetches\": %ld, \"evictions\": %ld, \"trimmed\": %ld, \"bytes_read\": %ld, \"read_ms\": %.1f, "
                  "\"commit_ms_sum\": %.1f, \"commit_ms_p50\": %.3f, \"commit_ms_p99\": %.3f, \"commits_with_io\": %zu}",
                  k, fixed ? "true" : "false", layers.size(), forwards, rows, req, hits, fetches, ev, tr, bytes_read.load(),
                  read_us.load() / 1e3, sum, pct(0.5), pct(0.99), c.size());
-        return b;
+        std::string out(b, (size_t) std::max(0, std::min(n, (int) sizeof(b) - 1)));
+        bool any_merged = false;
+        for (const auto & ly : layers) {
+            any_merged = any_merged || ly.merged;
+        }
+        if (!any_merged) {
+            return out;   // no merged span: the line is unchanged
+        }
+        // per layer group: plain tail layers and merged-span layers
+        out.pop_back();   // the closing brace
+        out += ", \"groups\": {";
+        for (int g = 0; g < 2; ++g) {
+            long gl = 0, grows = 0, greq = 0, ghits = 0, gfetch = 0, gev = 0, gtr = 0, gpre = 0, gbytes = 0;
+            int kmin = 0, kmax = 0, nmin = 0, nmax = 0;
+            for (const auto & ly : layers) {
+                if (ly.merged != (g == 1)) {
+                    continue;
+                }
+                kmin = gl ? std::min(kmin, ly.k) : ly.k;
+                kmax = gl ? std::max(kmax, ly.k) : ly.k;
+                nmin = gl ? std::min(nmin, ly.n_tail) : ly.n_tail;
+                nmax = gl ? std::max(nmax, ly.n_tail) : ly.n_tail;
+                ++gl;
+                grows += ly.lru.rows; greq += ly.lru.req_tail; ghits += ly.lru.hits; gfetch += ly.lru.fetches;
+                gev += ly.lru.evictions; gtr += ly.lru.trimmed; gpre += ly.lru.preloaded;
+                gbytes += (long) (rec_bytes(ly) * (size_t) ly.k);
+            }
+            snprintf(b, sizeof(b),
+                     "%s\"%s\": {\"layers\": %ld, \"k_min\": %d, \"k_max\": %d, \"span_min\": %d, \"span_max\": %d, "
+                     "\"cache_bytes\": %ld, \"rows_layer_sum\": %ld, \"req_tail\": %ld, \"hits\": %ld, \"fetches\": %ld, "
+                     "\"evictions\": %ld, \"trimmed\": %ld, \"preloaded\": %ld, \"hit_rate\": %.4f}",
+                     g ? ", " : "", g ? "merged" : "tail", gl, kmin, kmax, nmin, nmax, gbytes, grows, greq, ghits, gfetch,
+                     gev, gtr, gpre, greq ? (double) ghits / (double) greq : 0.0);
+            out += b;
+        }
+        out += "}}";
+        return out;
     }
 
 private:

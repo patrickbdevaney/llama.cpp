@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <iterator>
 #include <list>
-#include <unordered_map>
 #include <vector>
 
 struct deepseek41_tiered_lru {
@@ -25,18 +24,41 @@ struct deepseek41_tiered_lru {
     int k = 0;
 
     // telemetry, summed over forwards
-    long rows = 0, req_tail = 0, hits = 0, fetches = 0, evictions = 0, trimmed = 0;
+    long rows = 0, req_tail = 0, hits = 0, fetches = 0, evictions = 0, trimmed = 0, preloaded = 0;
 
     deepseek41_tiered_lru() = default;
     deepseek41_tiered_lru(std::vector<uint8_t> is_tail, int k_) : tail(std::move(is_tail)), k(k_) { reset(); }
 
     void reset() {
         lru.clear();
-        pos.clear();
+        pos.assign(tail.size(), std::list<int>::iterator());   // value-initialised: never a dangling end()
         slot.assign(tail.size(), -1);
+        pend_mark.assign(tail.size(), 0);
+        pend_epoch = 0;
         free_slots.clear();
         for (int s = k - 1; s >= 0; --s) {
             free_slots.push_back(s);   // pop_back hands out slot 0 first
+        }
+    }
+
+    // Load-time warm start: insert rows (tail rows not yet cached) in the given order, the first one at the LRU end,
+    // into free slots only (never evicts; stops when the cache is full). Appends one fetch per inserted row. Not counted
+    // as requests or fetches.
+    void preload(const std::vector<int> & rows_in, std::vector<fetch> & out_fetch) {
+        for (int e : rows_in) {
+            if ((int) lru.size() >= k || free_slots.empty()) {
+                break;
+            }
+            if (e < 0 || e >= (int) tail.size() || !tail[e] || slot[e] >= 0) {
+                continue;
+            }
+            lru.push_back(e);
+            pos[e] = std::prev(lru.end());
+            const int s = free_slots.back();
+            free_slots.pop_back();
+            slot[e] = s;
+            out_fetch.push_back({e, s});
+            ++preloaded;
         }
     }
 
@@ -48,6 +70,11 @@ struct deepseek41_tiered_lru {
     void on_forward(const int32_t * req, int R, int topk, std::vector<fetch> & out_fetch, std::vector<int> & out_evict) {
         rows += R;
         pend.clear();
+        // per-forward dedupe stamp (O(1) per request; the cache may hold hundreds of rows with a merged span)
+        if (++pend_epoch == 0) {
+            std::fill(pend_mark.begin(), pend_mark.end(), 0);
+            pend_epoch = 1;
+        }
         long f = 0, tr = 0;
         for (int i = 0; i < R; ++i) {
             for (int j = 0; j < topk; ++j) {
@@ -56,18 +83,18 @@ struct deepseek41_tiered_lru {
                     continue;
                 }
                 ++req_tail;
-                auto it = pos.find(e);
-                if (it != pos.end()) {
+                if (slot[e] >= 0) {   // cached <=> in the LRU list
                     ++hits;
-                    lru.splice(lru.end(), lru, it->second);
+                    lru.splice(lru.end(), lru, pos[e]);
                     continue;
                 }
                 if (k == 0) {
                     continue;
                 }
-                if (std::find(pend.begin(), pend.end(), e) != pend.end()) {
+                if (pend_mark[e] == pend_epoch) {
                     continue;
                 }
+                pend_mark[e] = pend_epoch;
                 pend.push_back(e);
             }
         }
@@ -85,7 +112,7 @@ struct deepseek41_tiered_lru {
             if ((int) lru.size() > k) {
                 const int v = lru.front();
                 lru.pop_front();
-                pos.erase(v);
+                pos[v] = std::list<int>::iterator();
                 s = slot[v];
                 slot[v] = -1;
                 out_evict.push_back(v);
@@ -101,6 +128,8 @@ struct deepseek41_tiered_lru {
 
 private:
     std::list<int> lru;
-    std::unordered_map<int, std::list<int>::iterator> pos;
+    std::vector<std::list<int>::iterator> pos;   // [n_expert] valid iff slot[row] >= 0
     std::vector<int> slot, free_slots, pend;
+    std::vector<uint32_t> pend_mark;             // [n_expert] == pend_epoch: already pending this forward
+    uint32_t pend_epoch = 0;
 };

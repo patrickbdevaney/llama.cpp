@@ -325,7 +325,11 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
                 const int64_t n_e = (int64_t) (*pb)[p + 1] - (int64_t) (*pb)[p];
                 pools[p].lo   = (int32_t) (*pb)[p];
                 pools[p].hi   = (int32_t) (*pb)[p + 1];
-                if (tiered_mode && (size_t) i < expert_tiered_pool.size() && expert_tiered_pool[i] == p) {
+                const bool tiered_p = tiered_mode && (size_t) i < expert_tiered_pool.size() &&
+                    (expert_tiered_pool[i] == p ||
+                     // merged span: the pool before the tail is served from the same cache
+                     ((size_t) i < tiered_merged.size() && tiered_merged[i] && expert_tiered_pool[i] == p + 1));
+                if (tiered_p) {
                     // tiered: never loaded; create_tiered_cache() reads the file offsets and puts a cache here
                     create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, suffix.c_str(), i), {n_embd,   n_ff_exp, n_e}, TENSOR_SKIP);
                     create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, suffix.c_str(), i), {n_ff_exp, n_embd,   n_e}, TENSOR_SKIP);
@@ -489,32 +493,71 @@ static double dsv41_env_f(const char * name, double def) {
 }
 
 // Pick resident or tiered mode for a file with tail pools, and the cache size k (G384_TIERED.md section 3).
+// LLAMA_TIERED_SPAN=merge (tiered mode only): where the pool before the tail has the tail's ggml type for gate, up and
+// down (same expert shape), the two pools form one tiered span [lo_prev, n_expert) with LLAMA_TIERED_K_MERGED slots;
+// the previous pool is then not loaded. Default k = today's resident slots of the layer (previous pool + LLAMA_TIERED_K)
+// minus LLAMA_TIERED_DEMOTE (16), so each merged layer holds 16 experts fewer than without the merge (with
+// LLAMA_TIERED_K=72 this is span - 16).
 void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
     const char * mode_env = getenv("LLAMA_TIERED");
     const std::string mode = mode_env && *mode_env ? mode_env : "auto";
     if (mode != "auto" && mode != "on" && mode != "off") {
         throw std::runtime_error("LLAMA_TIERED must be auto, on or off, not '" + mode + "'");
     }
+    const char * span_env = getenv("LLAMA_TIERED_SPAN");
+    const std::string span = span_env && *span_env ? span_env : "off";
+    if (span != "off" && span != "merge") {
+        throw std::runtime_error("LLAMA_TIERED_SPAN must be off or merge, not '" + span + "'");
+    }
 
-    // bytes of the tail pools and of one cache slot over all tiered layers
+    const uint32_t n_main = hparams.n_layer();
+    auto pool_meta = [&](llm_tensor t, uint32_t p, uint32_t il) -> const ggml_tensor * {
+        return ml.require_tensor_meta(tn(t, ("pool" + std::to_string(p) + ".weight").c_str(), il).str());
+    };
+    static const llm_tensor projs[3] = {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_DOWN_EXPS};
+
+    // bytes of the tail pools and of one cache slot over all tiered layers; per layer: slot bytes, tail size,
+    // whether the previous pool can merge, and the merged span
     size_t tail_bytes = 0, per_k = 0;
     int    n_tail = 0;
-    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+    std::vector<size_t>  slot_b(n_main, 0);
+    std::vector<int>     nt_l(n_main, 0), span_l(n_main, 0);
+    std::vector<uint8_t> can_merge(n_main, 0);
+    std::vector<size_t>  prev_b(n_main, 0);
+    for (uint32_t il = 0; il < n_main; ++il) {
         const uint32_t p = expert_tiered_pool[il];
         if (p == 0xFFFFFFFFu) {
             continue;
         }
         const auto & b = expert_pool_bounds[il];
         const int nt = (int) (b[p + 1] - b[p]);
-        if (n_tail != 0 && nt != n_tail) {
+        if (span == "off" && n_tail != 0 && nt != n_tail) {
             throw std::runtime_error("tiered pools of different sizes are not supported");
         }
-        n_tail = nt;
-        for (auto t : {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_DOWN_EXPS}) {
-            const std::string name = tn(t, ("pool" + std::to_string(p) + ".weight").c_str(), il).str();
-            const ggml_tensor * meta = ml.require_tensor_meta(name);
-            tail_bytes += ggml_nbytes(meta);
-            per_k      += ggml_nbytes(meta) / nt;
+        n_tail = std::max(n_tail, nt);
+        nt_l[il] = nt;
+        for (auto t : projs) {
+            const ggml_tensor * meta = pool_meta(t, p, il);
+            tail_bytes  += ggml_nbytes(meta);
+            per_k       += ggml_nbytes(meta) / nt;
+            slot_b[il]  += ggml_nbytes(meta) / nt;
+        }
+        if (span == "merge" && p >= 1) {
+            const int np = (int) (b[p] - b[p - 1]);
+            bool ok = true;
+            size_t pb = 0;
+            for (auto t : projs) {
+                const ggml_tensor * mt = pool_meta(t, p, il);
+                const ggml_tensor * mp = pool_meta(t, p - 1, il);
+                ok = ok && mp->type == mt->type && mp->ne[0] == mt->ne[0] && mp->ne[1] == mt->ne[1] &&
+                     mp->ne[2] == np && ggml_nbytes(mp) / np == ggml_nbytes(mt) / nt;
+                pb += ggml_nbytes(mp);
+            }
+            if (ok) {
+                can_merge[il] = 1;
+                prev_b[il]    = pb;
+                span_l[il]    = (int) (b[p + 1] - b[p - 1]);
+            }
         }
     }
 
@@ -550,23 +593,111 @@ void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
         return;
     }
 
-    const int k_req = std::min(n_tail, std::max(0, (int) dsv41_env_f("LLAMA_TIERED_K", 16)));
-    int k = k_req;
-    if (!ml.no_alloc && k > 0) {
-        const double room = (double) free_mem - (double) (ml.n_bytes - tail_bytes) - reserve - staging;
-        const int k_fit = room <= 0 ? 0 : (int) std::min<double>(n_tail, std::floor(room / (double) per_k));
-        if (k_fit < k_req) {
-            if (dsv41_env_f("LLAMA_TIERED_STRICT", 1) != 0) {
-                throw std::runtime_error(format("tiered: k %d does not fit (room for %d slots, %.2f GiB per slot); "
-                                                "lower LLAMA_TIERED_K or LLAMA_TIERED_RESERVE_GIB, or set LLAMA_TIERED_STRICT=0",
-                                                k_req, k_fit, per_k / GiB));
+    tiered_merged.assign(n_main, 0);
+    tiered_k_layer.assign(n_main, 0);
+
+    if (span == "off") {
+        // the original single-k path
+        const int k_req = std::min(n_tail, std::max(0, (int) dsv41_env_f("LLAMA_TIERED_K", 16)));
+        int k = k_req;
+        if (!ml.no_alloc && k > 0) {
+            const double room = (double) free_mem - (double) (ml.n_bytes - tail_bytes) - reserve - staging;
+            const int k_fit = room <= 0 ? 0 : (int) std::min<double>(n_tail, std::floor(room / (double) per_k));
+            if (k_fit < k_req) {
+                if (dsv41_env_f("LLAMA_TIERED_STRICT", 1) != 0) {
+                    throw std::runtime_error(format("tiered: k %d does not fit (room for %d slots, %.2f GiB per slot); "
+                                                    "lower LLAMA_TIERED_K or LLAMA_TIERED_RESERVE_GIB, or set LLAMA_TIERED_STRICT=0",
+                                                    k_req, k_fit, per_k / GiB));
+                }
+                LLAMA_LOG_WARN("%s: k clamped from %d to %d by free memory\n", __func__, k_req, k_fit);
+                k = k_fit;
             }
-            LLAMA_LOG_WARN("%s: k clamped from %d to %d by free memory\n", __func__, k_req, k_fit);
-            k = k_fit;
+        }
+        tiered_k = k;
+        for (uint32_t il = 0; il < n_main; ++il) {
+            if (expert_tiered_pool[il] != 0xFFFFFFFFu) {
+                tiered_k_layer[il] = k;
+            }
+        }
+        LLAMA_LOG_INFO("%s: tiered k = %d of %d tail experts per layer (%.2f GiB cache)\n", __func__, k, n_tail, k * per_k / GiB);
+        return;
+    }
+
+    // merged span: per-layer k. Unmerged layers: LLAMA_TIERED_K; merged layers: LLAMA_TIERED_K_MERGED, default
+    // (previous pool + LLAMA_TIERED_K) - LLAMA_TIERED_DEMOTE. Each is clamped to [0, span of that layer].
+    const int  k_env    = std::max(0, (int) dsv41_env_f("LLAMA_TIERED_K", 16));
+    const int  demote   = std::max(0, (int) dsv41_env_f("LLAMA_TIERED_DEMOTE", 16));
+    const char * kme    = getenv("LLAMA_TIERED_K_MERGED");
+    const bool k_m_set  = kme && *kme;
+    const int  k_m_env  = k_m_set ? std::max(0, atoi(kme)) : 0;
+
+    size_t skipped = tail_bytes;   // file bytes that are not loaded as weights
+    double need    = 0;            // cache bytes at the requested k
+    int n_merged = 0, k_m_lo = 0, k_m_hi = 0, span_lo = 0, span_hi = 0;
+    for (uint32_t il = 0; il < n_main; ++il) {
+        if (expert_tiered_pool[il] == 0xFFFFFFFFu) {
+            continue;
+        }
+        int k;
+        if (can_merge[il]) {
+            tiered_merged[il] = 1;
+            skipped += prev_b[il];
+            const int sp = span_l[il];
+            // today's resident slots of this layer = the previous pool + the plain cache; demote 16 of them
+            const int today = (sp - nt_l[il]) + std::min(nt_l[il], k_env);
+            k = std::min(sp, k_m_set ? k_m_env : std::max(0, today - demote));
+            k_m_lo  = n_merged ? std::min(k_m_lo, k)   : k;
+            k_m_hi  = n_merged ? std::max(k_m_hi, k)   : k;
+            span_lo = n_merged ? std::min(span_lo, sp) : sp;
+            span_hi = n_merged ? std::max(span_hi, sp) : sp;
+            ++n_merged;
+        } else {
+            k = std::min(nt_l[il], k_env);
+        }
+        tiered_k_layer[il] = k;
+        need += (double) k * (double) slot_b[il];
+    }
+
+    if (!ml.no_alloc && need > 0) {
+        const double room = (double) free_mem - (double) (ml.n_bytes - skipped) - reserve - staging;
+        if (need > room) {
+            if (dsv41_env_f("LLAMA_TIERED_STRICT", 1) != 0) {
+                throw std::runtime_error(format("tiered: the merged-span caches need %.2f GiB, room is %.2f GiB; lower "
+                                                "LLAMA_TIERED_K_MERGED / raise LLAMA_TIERED_DEMOTE, lower LLAMA_TIERED_K or "
+                                                "LLAMA_TIERED_RESERVE_GIB, or set LLAMA_TIERED_STRICT=0",
+                                                need / GiB, room / GiB));
+            }
+            // scale every layer's k by the same factor (with one k for all layers this is floor(room / per_k))
+            const double f = room <= 0 ? 0.0 : room / need;
+            for (uint32_t il = 0; il < n_main; ++il) {
+                tiered_k_layer[il] = (int) std::floor((double) tiered_k_layer[il] * f);
+            }
+            LLAMA_LOG_WARN("%s: every tiered k scaled by %.3f by free memory (%.2f GiB needed, %.2f GiB room)\n",
+                           __func__, f, need / GiB, room / GiB);
         }
     }
-    tiered_k = k;
-    LLAMA_LOG_INFO("%s: tiered k = %d of %d tail experts per layer (%.2f GiB cache)\n", __func__, k, n_tail, k * per_k / GiB);
+
+    double cache = 0;
+    tiered_k = 0;
+    bool first_plain = true;
+    n_merged = 0;
+    for (uint32_t il = 0; il < n_main; ++il) {
+        if (expert_tiered_pool[il] == 0xFFFFFFFFu) {
+            continue;
+        }
+        cache += (double) tiered_k_layer[il] * (double) slot_b[il];
+        if (tiered_merged[il]) {
+            k_m_lo = n_merged ? std::min(k_m_lo, tiered_k_layer[il]) : tiered_k_layer[il];
+            k_m_hi = n_merged ? std::max(k_m_hi, tiered_k_layer[il]) : tiered_k_layer[il];
+            ++n_merged;
+        } else if (first_plain) {
+            tiered_k = tiered_k_layer[il];
+            first_plain = false;
+        }
+    }
+    LLAMA_LOG_INFO("%s: LLAMA_TIERED_SPAN=merge: %d merged layers (span %d..%d experts, k %d..%d, %.2f GiB not loaded as "
+                   "weights), plain tiered k = %d; %.2f GiB cache in all\n", __func__, n_merged, span_lo, span_hi,
+                   k_m_lo, k_m_hi, (skipped - tail_bytes) / GiB, tiered_k, cache / GiB);
 }
 
 // Build the slot caches on the buffer type of each layer's resident experts and start the fetch threads.
@@ -585,69 +716,128 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
         throw std::runtime_error(std::string("tiered: no buffer type for ") + ggml_get_name(t));
     };
 
-    int n_tail = 0;
+    static const llm_tensor projs[deepseek41_tiered::N_PROJ] = {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_DOWN_EXPS};
+
+    std::vector<std::vector<int>> warm;   // per tiered layer: rows to preload (merged span: the previous pool)
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         const uint32_t p = expert_tiered_pool[il];
         if (p == 0xFFFFFFFFu) {
             continue;
         }
+        const bool merged = il < tiered_merged.size() && tiered_merged[il];
+        const uint32_t p0 = merged ? p - 1 : p;   // first pool of the tiered span
+        const int k_l = il < tiered_k_layer.size() ? tiered_k_layer[il] : tiered_k;
         auto & pools = expert_pools.at(il);
         GGML_ASSERT(p < pools.size() && p >= 1);
         deepseek41_tiered::layer ly;
         ly.il     = (int) il;
-        ly.pool   = (int) p;
-        ly.lo     = pools[p].lo;
-        ly.n_tail = pools[p].hi - pools[p].lo;
-        n_tail    = ly.n_tail;
+        ly.pool   = (int) p0;
+        ly.lo     = pools[p0].lo;
+        ly.n_tail = pools[p].hi - pools[p0].lo;
+        ly.k      = std::min(k_l, ly.n_tail);
+        ly.merged = merged;
 
-        const ggml_backend_buffer_type_t buft = buft_of(pools[0].gate);
+        // the cache goes where the layer's resident experts are: its first pool outside the span; a span that
+        // covers every pool falls back to the layer's shared expert
+        const ggml_tensor * home = p0 > 0 ? pools[0].gate : layers[il].ffn_gate_shexp;
+        GGML_ASSERT(home != nullptr);
+        const ggml_backend_buffer_type_t buft = buft_of(home);
         ggml_context *& ctx = ctx_of[buft];
-        if (tiered_k > 0 && ctx == nullptr) {
+        if (ly.k > 0 && ctx == nullptr) {
             ggml_init_params ip = { ggml_tensor_overhead() * 3 * hparams.n_layer() + 1024, nullptr, true };
             ctx = ggml_init(ip);
             rt->ctxs.push_back(ctx);
         }
 
-        int i_proj = 0;
-        bool aligned = true;
-        for (auto t : {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_DOWN_EXPS}) {
-            const std::string name = tn(t, ("pool" + std::to_string(p) + ".weight").c_str(), il).str();
-            const auto & w = ml.require_weight(name.c_str());
-            if (w.idx >= ml.file_paths.size() || ml.file_paths[w.idx].empty()) {
-                throw std::runtime_error("tiered: the model was not opened from a path, the tail cannot be read");
+        // one source per pool of the span; all share the expert slice size and type of the tail pool
+        ggml_type type[deepseek41_tiered::N_PROJ] = {};
+        for (uint32_t q = p0; q <= p; ++q) {
+            deepseek41_tiered::source sr;
+            sr.lo = pools[q].lo - ly.lo;
+            sr.n  = pools[q].hi - pools[q].lo;
+            bool aligned = true;
+            for (int i_proj = 0; i_proj < deepseek41_tiered::N_PROJ; ++i_proj) {
+                const std::string name = tn(projs[i_proj], ("pool" + std::to_string(q) + ".weight").c_str(), il).str();
+                const auto & w = ml.require_weight(name.c_str());
+                if (w.idx >= ml.file_paths.size() || ml.file_paths[w.idx].empty()) {
+                    throw std::runtime_error("tiered: the model was not opened from a path, the tail cannot be read");
+                }
+                const size_t part = ggml_nbytes(w.tensor) / sr.n;
+                if (q == p0) {
+                    ly.part[i_proj] = part;
+                    type[i_proj]    = w.tensor->type;
+                } else if (part != ly.part[i_proj] || w.tensor->type != type[i_proj]) {
+                    // setup_tiered only merges pools of equal type and expert shape
+                    throw std::runtime_error(format("tiered: layer %u pool %u does not match the span (%s)", il, q, name.c_str()));
+                }
+                sr.file[i_proj] = (int) w.idx;   // split GGUF: each projection may sit in its own shard
+                sr.off[i_proj] = w.offs;
+                aligned = aligned && w.offs % 4096 == 0 && part % 4096 == 0;
+                if (ly.k > 0 && q == p) {
+                    ggml_tensor * c = ggml_new_tensor_3d(ctx, w.tensor->type, w.tensor->ne[0], w.tensor->ne[1], ly.k);
+                    ggml_format_name(c, "blk.%u.%s.tiered_cache", il,
+                                     projs[i_proj] == LLM_TENSOR_FFN_GATE_EXPS ? "ffn_gate_exps" :
+                                     projs[i_proj] == LLM_TENSOR_FFN_UP_EXPS   ? "ffn_up_exps"   : "ffn_down_exps");
+                    ly.cache[i_proj] = c;
+                }
             }
-            ly.file          = w.idx;
-            ly.off[i_proj]   = w.offs;
-            ly.part[i_proj]  = ggml_nbytes(w.tensor) / ly.n_tail;
-            aligned = aligned && w.offs % 4096 == 0 && ly.part[i_proj] % 4096 == 0;
-            if (tiered_k > 0) {
-                ggml_tensor * c = ggml_new_tensor_3d(ctx, w.tensor->type, w.tensor->ne[0], w.tensor->ne[1], tiered_k);
-                ggml_format_name(c, "blk.%u.%s.tiered_cache", il,
-                                 t == LLM_TENSOR_FFN_GATE_EXPS ? "ffn_gate_exps" : t == LLM_TENSOR_FFN_UP_EXPS ? "ffn_up_exps" : "ffn_down_exps");
-                ly.cache[i_proj] = c;
+            sr.direct = aligned;
+            if (merged && !aligned) {
+                LLAMA_LOG_WARN("%s: layer %u pool %u is not 4 KiB aligned: its experts are read buffered (page cache)\n",
+                               __func__, il, q);
             }
-            ++i_proj;
+            ly.src_of.resize((size_t) sr.lo + sr.n, (uint8_t) ly.srcs.size());
+            ly.srcs.push_back(sr);
         }
-        ly.direct = aligned;
+        GGML_ASSERT((int) ly.src_of.size() == ly.n_tail);
 
         std::vector<uint8_t> is_tail(hparams.n_expert, 0);
         for (int e = ly.lo; e < ly.lo + ly.n_tail; ++e) {
             is_tail[e] = 1;
         }
-        ly.lru = deepseek41_tiered_lru(std::move(is_tail), std::min(tiered_k, ly.n_tail));
+        ly.lru = deepseek41_tiered_lru(std::move(is_tail), ly.k);
 
-        if (tiered_k > 0) {
+        // warm start (ignored when every layer is fixed: warm_fill_all): a layer whose cache holds its whole span
+        // gets every row; a merged span gets the previous pool's experts (resident until now), in id order, up to k.
+        // With LLAMA_TIERED_SPAN=off a full cache means every layer is fixed, so this list stays unused there.
+        std::vector<int> rows;
+        if (ly.k > 0 && ly.k == ly.n_tail) {
+            for (int j = 0; j < ly.n_tail; ++j) {
+                rows.push_back(ly.lo + j);
+            }
+        } else if (merged && ly.k > 0) {
+            const int n_prev = pools[p0].hi - pools[p0].lo;
+            for (int j = 0; j < std::min(n_prev, ly.k); ++j) {
+                rows.push_back(ly.lo + j);
+            }
+        }
+
+        if (ly.k > 0) {
+            pools[p].lo   = ly.lo;
             pools[p].gate = ly.cache[0];
             pools[p].up   = ly.cache[1];
             pools[p].down = ly.cache[2];
+            if (merged) {
+                pools.erase(pools.begin() + p0);   // its experts are now rows of the span
+            }
         } else {
-            pools.erase(pools.begin() + p);   // k == 0: the router masks every tail expert, no pool runs
+            // k == 0: the router masks every expert of the span, no pool runs
+            pools.erase(pools.begin() + p0, pools.begin() + p + 1);
+            if (pools.empty()) {
+                throw std::runtime_error(format("tiered: layer %u has no resident pool and no cache slots; raise "
+                                                "LLAMA_TIERED_K_MERGED", il));
+            }
         }
         rt->layer_of[il] = (int) rt->layers.size();
         rt->layers.push_back(std::move(ly));
+        warm.push_back(std::move(rows));
     }
-    rt->k     = std::min(tiered_k, n_tail);
-    rt->fixed = rt->k == n_tail;
+    rt->k     = 0;
+    rt->fixed = true;
+    for (const auto & ly : rt->layers) {
+        rt->k     = std::max(rt->k, ly.k);
+        rt->fixed = rt->fixed && ly.k == ly.n_tail;
+    }
 
     for (auto & [buft, ctx] : ctx_of) {
         if (ctx == nullptr) {
@@ -679,6 +869,19 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
         } else {
             rt->start((int) dsv41_env_f("LLAMA_TIERED_IO_THREADS", 8),
                       (size_t) (dsv41_env_f("LLAMA_TIERED_STAGING_MB", 256.0) * 1024 * 1024));
+            long n_warm = 0;
+            for (size_t li = 0; li < warm.size(); ++li) {
+                if (!warm[li].empty()) {
+                    rt->preload((int) li, warm[li]);
+                    n_warm += (long) warm[li].size();
+                }
+            }
+            if (n_warm > 0) {
+                const auto t0 = std::chrono::steady_clock::now();
+                rt->commit(/* count */ false);
+                LLAMA_LOG_INFO("%s: merged spans warm-started with %ld experts in %.1f s\n", __func__, n_warm,
+                               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            }
         }
     }
     tiered = std::move(rt);
@@ -1487,7 +1690,7 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
             ggml_prec_set_acc(router_logits, GGML_PREC_F32);
             cb(router_logits, "ffn_moe_logits", il);
 
-            if (pmodel.tiered->k > 0) {
+            if (pmodel.tiered->layers[ti].k > 0) {
                 ggml_tensor * probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, router_logits));
                 // top-k is a strided view of the argsort: make it contiguous so it can be read back whole
                 e.req = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, ggml_add(ctx0, probs, exp_probs_b), hparams.n_expert_used()));

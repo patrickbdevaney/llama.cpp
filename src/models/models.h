@@ -1414,7 +1414,11 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     // its tensors and serves it from a k-slot cache. LLAMA_TIERED=auto|on|off, LLAMA_TIERED_K, see setup_tiered().
     std::vector<uint32_t> expert_tiered_pool;
     bool tiered_mode = false;
-    int  tiered_k    = 0;
+    int  tiered_k    = 0;                  // cache slots of the plain (unmerged) tiered layers
+    // LLAMA_TIERED_SPAN=merge: per layer, 1 = the pool before the tiered pool joins the tiered span (same ggml types,
+    // contiguous); its tensors are skipped and its experts served from the cache. Set by setup_tiered (tiered mode).
+    std::vector<uint8_t> tiered_merged;    // [n_layer]
+    std::vector<int>     tiered_k_layer;   // [n_layer] cache slots per tiered layer (merged layers: LLAMA_TIERED_K_MERGED)
     std::shared_ptr<struct deepseek41_tiered> tiered;
 
     void setup_tiered(llama_model_loader & ml);

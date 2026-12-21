@@ -10324,6 +10324,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {1, 8, 512}) {
         test_cases.emplace_back(new test_mul_mat_id_tiered(GGML_TYPE_IQ1_M, 384, 312, 16, 6, 256, n, 512));
         test_cases.emplace_back(new test_mul_mat_id_tiered(GGML_TYPE_IQ1_M, 384, 312,  1, 6, 256, n, 512));
+        // merged tiered span (LLAMA_TIERED_SPAN=merge): ~300 cache slots over a 376-row span
+        test_cases.emplace_back(new test_mul_mat_id_tiered(GGML_TYPE_IQ1_M, 384,   8, 300, 6, 256, n, 512));
     }
     test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_F16, 8, 0, 1, 6, true, 64, 64, 256));
     test_cases.emplace_back(new test_mul_mat_id_pool(GGML_TYPE_F16, 8, 0, 1, 6, false, 64, 64, 256));
