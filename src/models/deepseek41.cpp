@@ -755,6 +755,7 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
     rt->n_expert = (int) hparams.n_expert;
     rt->layer_of.assign(hparams.n_layer(), -1);
     rt->miss_fetch = tiered_miss_fetch;
+    rt->verify     = (int) dsv41_env_f("LLAMA_TIERED_VERIFY", 0);
 
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_of;
     auto buft_of = [&](const ggml_tensor * t) -> ggml_backend_buffer_type_t {
@@ -841,6 +842,26 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
             ly.srcs.push_back(sr);
         }
         GGML_ASSERT((int) ly.src_of.size() == ly.n_tail);
+
+        // LLAMA_TIERED_VERIFY: the pools left resident in this layer, to check offs + j * slice against the loaded bytes
+        for (uint32_t q = 0; rt->verify > 0 && q < p0; ++q) {
+            if (!pools[q].gate || !pools[q].up || !pools[q].down) {
+                continue;
+            }
+            deepseek41_tiered::rcheck rc;
+            rc.il = (int) il;
+            rc.q  = (int) q;
+            rc.n  = pools[q].hi - pools[q].lo;
+            const ggml_tensor * ts[deepseek41_tiered::N_PROJ] = {pools[q].gate, pools[q].up, pools[q].down};
+            for (int i_proj = 0; i_proj < deepseek41_tiered::N_PROJ; ++i_proj) {
+                const auto & w = ml.require_weight(ggml_get_name(ts[i_proj]));
+                rc.t[i_proj]    = ts[i_proj];
+                rc.off[i_proj]  = w.offs;
+                rc.file[i_proj] = (int) w.idx;
+                rc.part[i_proj] = ggml_nbytes(w.tensor) / rc.n;
+            }
+            rt->rchecks.push_back(rc);
+        }
 
         std::vector<uint8_t> is_tail(hparams.n_expert, 0);
         for (int e = ly.lo; e < ly.lo + ly.n_tail; ++e) {
@@ -1622,6 +1643,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         GGML_UNUSED(ubatch);
+        rt->verify_resident_once();
         rt->commit();
         hm.resize(rt->n_expert);
         hs.resize(rt->n_expert);

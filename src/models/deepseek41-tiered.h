@@ -36,6 +36,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -98,6 +99,9 @@ struct deepseek41_tiered {
 
     ~deepseek41_tiered() {
         stop();
+        if (verify > 0) {
+            fprintf(stderr, "deepseek41_tiered: VERIFY level %d: %ld checks, %ld mismatches\n", verify, verify_checked, verify_bad);
+        }
         if (!layers.empty()) {
             const std::string js = stats_json();
             fprintf(stderr, "deepseek41_tiered: %s\n", js.c_str());
@@ -205,6 +209,100 @@ struct deepseek41_tiered {
         }
     }
 
+    // ------------------------------------------------------------------ LLAMA_TIERED_VERIFY (debug, default 0)
+    // 1: after each upload, read the slot back and compare it with a buffered file read of the expert; before the first
+    //    forward, compare sampled experts of each resident pool of the tiered layers with the file at offs + j * slice.
+    // 2: also re-check every requested row and slot uniqueness on every fetch-mode forward. Logs and counts only.
+    struct rcheck {
+        int il = -1, q = -1, n = 0;
+        const ggml_tensor * t[N_PROJ] = {};
+        uint64_t off[N_PROJ] = {};
+        int file[N_PROJ] = {};
+        size_t part[N_PROJ] = {};
+    };
+    int verify = 0;
+    long verify_checked = 0, verify_bad = 0;
+    std::vector<rcheck> rchecks;
+    bool rchecks_done = false;
+
+    bool verify_cmp(const std::vector<uint8_t> & want, const std::vector<uint8_t> & got, const char * what, int il,
+                    int row, int slot, int proj, uint64_t file_off) {
+        ++verify_checked;
+        if (want.size() == got.size() && memcmp(want.data(), got.data(), want.size()) == 0) {
+            return true;
+        }
+        size_t first = want.size(), n_diff = 0;
+        for (size_t i = 0; i < std::min(want.size(), got.size()); ++i) {
+            if (want[i] != got[i]) {
+                first = std::min(first, i);
+                ++n_diff;
+            }
+        }
+        if (verify_bad++ < 64) {
+            fprintf(stderr, "deepseek41_tiered: VERIFY %s mismatch: layer %d row %d slot %d proj %d (file offset %llu): "
+                            "%zu of %zu bytes differ, first at %zu\n",
+                    what, il, row, slot, proj, (unsigned long long) file_off, n_diff, want.size(), first);
+        }
+        return false;
+    }
+
+    // device bytes of cache/overflow slot `slot` vs a buffered file read of global row `row` of layer ly
+    void verify_slot(const layer & ly, int row, int slot, bool ovf, const char * what) {
+        const int j = row - ly.lo;
+        if (j < 0 || j >= ly.n_tail) {
+            if (verify_bad++ < 64) {
+                fprintf(stderr, "deepseek41_tiered: VERIFY %s: layer %d row %d is outside the span [%d, %d)\n", what, ly.il,
+                        row, ly.lo, ly.lo + ly.n_tail);
+            }
+            return;
+        }
+        const source & sr = ly.srcs[ly.src_of[j]];
+        const uint64_t jl = (uint64_t) (j - sr.lo);
+        std::vector<uint8_t> want, got;
+        for (int p = 0; p < N_PROJ; ++p) {
+            want.resize(ly.part[p]);
+            got.resize(ly.part[p]);
+            const uint64_t at = sr.off[p] + jl * ly.part[p];
+            files_buf[sr.file[p]].pread_full(want.data(), ly.part[p], at);
+            ggml_backend_tensor_get(ovf ? ly.ovf[p] : ly.cache[p], got.data(), (size_t) slot * ly.part[p], ly.part[p]);
+            verify_cmp(want, got, what, ly.il, row, slot, p, at);
+        }
+    }
+
+    // once, before the first forward (the resident tensors are loaded by then)
+    void verify_resident_once() {
+        if (verify <= 0 || rchecks_done) {
+            return;
+        }
+        rchecks_done = true;
+        const long bad0 = verify_bad, n0 = verify_checked;
+        std::vector<uint8_t> want, got;
+        for (const auto & rc : rchecks) {
+            const int js[3] = {0, rc.n / 2, rc.n - 1};
+            for (int s = 0; s < 3; ++s) {
+                const int j = js[s];
+                if (s > 0 && j == js[s - 1]) {
+                    continue;
+                }
+                for (int p = 0; p < N_PROJ; ++p) {
+                    if (rc.t[p] == nullptr || rc.t[p]->buffer == nullptr) {
+                        continue;
+                    }
+                    want.resize(rc.part[p]);
+                    got.resize(rc.part[p]);
+                    const uint64_t at = rc.off[p] + (uint64_t) j * rc.part[p];
+                    files_buf[rc.file[p]].pread_full(want.data(), rc.part[p], at);
+                    ggml_backend_tensor_get(rc.t[p], got.data(), (size_t) j * rc.part[p], rc.part[p]);
+                    char what[64];
+                    snprintf(what, sizeof(what), "resident pool %d", rc.q);
+                    verify_cmp(want, got, what, rc.il, j, j, p, at);
+                }
+            }
+        }
+        fprintf(stderr, "deepseek41_tiered: VERIFY resident pools vs file: %ld checks, %ld mismatches\n",
+                verify_checked - n0, verify_bad - bad0);
+    }
+
     // ------------------------------------------------------------------ LLAMA_TIERED_MISS=fetch
     // Custom op (CPU backend, between a tiered layer's top-k and its experts). src[0] = I32 top-k ids of the ubatch
     // (contiguous), dst = F32 [1, n_expert, 4]: plane 0 cache slot, 1 in-cache 0/1, 2 overflow slot, 3 in-overflow 0/1.
@@ -262,6 +360,9 @@ struct deepseek41_tiered {
                 abort();
             }
             upload(ly, jb->slot, jb->buf, jb->ovf);
+            if (verify > 0) {
+                verify_slot(ly, jb->row, jb->slot, jb->ovf, jb->ovf ? "overflow" : "fetch");
+            }
             {
                 std::lock_guard<std::mutex> g(mu);
                 ring_free.push_back(jb->buf);
@@ -283,6 +384,39 @@ struct deepseek41_tiered {
         for (size_t i = 0; i < to_ovf.size(); ++i) {
             o_slot[to_ovf[i]] = (float) i;
             o_in[to_ovf[i]]   = 1.0f;
+        }
+        if (verify >= 2) {
+            // every requested row present exactly once, with the right bytes; no two rows on one slot
+            std::vector<int> owner(ly.k, -1);
+            for (int e = ly.lo; e < ly.lo + ly.n_tail; ++e) {
+                const int s = ly.lru.slot_of(e);
+                if (s < 0) {
+                    continue;
+                }
+                if (s >= ly.k || owner[s] >= 0) {
+                    if (verify_bad++ < 64) {
+                        fprintf(stderr, "deepseek41_tiered: VERIFY layer %d: row %d has slot %d (k %d, owner %d)\n", ly.il,
+                                e, s, ly.k, s < ly.k ? owner[s] : -2);
+                    }
+                    continue;
+                }
+                owner[s] = e;
+            }
+            std::vector<uint8_t> seen(n_expert, 0);
+            for (int i = 0; i < n; ++i) {
+                const int e = req[i];
+                if (e < ly.lo || e >= ly.lo + ly.n_tail || seen[e]) {
+                    continue;
+                }
+                seen[e] = 1;
+                if (m_in[e] != 0.0f) {
+                    verify_slot(ly, e, (int) m_slot[e], false, "request");
+                } else if (o_in[e] != 0.0f) {
+                    verify_slot(ly, e, (int) o_slot[e], true, "request(overflow)");
+                } else if (verify_bad++ < 64) {
+                    fprintf(stderr, "deepseek41_tiered: VERIFY layer %d: requested row %d is in neither cache\n", ly.il, e);
+                }
+            }
         }
         fetched_sync += (long) jobs.size();
         ovf_fetched  += (long) to_ovf.size();
@@ -314,6 +448,9 @@ struct deepseek41_tiered {
                 for (int j = 0; j < ly.n_tail; ++j) {
                     read_expert(ly, j, buf);
                     upload(ly, j, buf);
+                    if (verify > 0) {
+                        verify_slot(ly, ly.lo + j, j, false, "fill");
+                    }
                 }
                 total += (long) (rec_bytes(ly) * (size_t) ly.n_tail);
             }
@@ -373,6 +510,9 @@ struct deepseek41_tiered {
                     throw std::runtime_error("tiered: " + jb->err);
                 }
                 upload(ly, jb->slot, jb->buf);
+                if (verify > 0) {
+                    verify_slot(ly, jb->row, jb->slot, false, count ? "commit" : "warm");
+                }
                 {
                     std::lock_guard<std::mutex> g(mu);
                     ring_free.push_back(jb->buf);
