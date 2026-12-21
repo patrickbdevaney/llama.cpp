@@ -2200,8 +2200,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // (n_pool - 1) * n_expert_used rows per token, which is the price of the static graph.
     // The id arithmetic runs in F32 (exact: ids < 2^24) because ggml has no integer elementwise ops.
     const int n_pool = pools ? (int) pools->size() : 1;
-    // LLAMA_POOL_SKIP=0 restores the compute-every-slot graph (control); default on
-    static const bool pool_skip = [] { const char * e = getenv("LLAMA_POOL_SKIP"); return !(e && *e == '0'); }();
+    // LLAMA_POOL_SKIP: "decode" (default) skips out-of-pool slots only for ubatches of <= 4 tokens, which every
+    // pool type runs on mmvq (per-row independent dot products: bit-identical to the compute-every-slot graph);
+    // "all" also skips in prefill (faster, but MMQ stream-k splits K by the global tile count, so results change
+    // at the rounding level: LO-S2c KL 0.029 vs control); "0" = compute-every-slot control.
+    static const int pool_skip_mode = [] {
+        const char * e = getenv("LLAMA_POOL_SKIP");
+        if (!e || !*e || !strcmp(e, "decode")) { return 1; }
+        if (!strcmp(e, "all") || !strcmp(e, "1")) { return 2; }
+        return 0;
+    }();
+    const bool pool_skip = pool_skip_mode == 2 || (pool_skip_mode == 1 && n_tokens <= 4);
     GGML_ASSERT(!pools || (!weight_before_ffn && !gate_up_exps && !up_exps_b && !gate_exps_b && !down_exps_b &&
                            !up_exps_s && !gate_exps_s && !down_exps_s && n_pool >= 1));
     ggml_tensor * ids_f = pools ? ggml_cast(ctx0, selected_experts, GGML_TYPE_F32) : nullptr; // [n_expert_used, n_tokens]
