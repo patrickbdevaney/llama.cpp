@@ -5212,9 +5212,10 @@ struct test_mul_mat_id_pool : public test_case {
     const int64_t m;
     const int64_t n;
     const int64_t k;
+    const bool skip; // out-of-pool slots carry GGML_MUL_MAT_ID_SKIP (fork pool-skip graph) instead of local 0
 
     std::string vars() override {
-        return "pool_dup," + VARS_TO_STR9(type_a, n_global, lo, hi, n_used, b, m, n, k);
+        return std::string(skip ? "pool_skip," : "pool_dup,") + VARS_TO_STR9(type_a, n_global, lo, hi, n_used, b, m, n, k);
     }
 
     double max_nmse_err() override {
@@ -5229,8 +5230,8 @@ struct test_mul_mat_id_pool : public test_case {
     }
 
     test_mul_mat_id_pool(ggml_type type_a = GGML_TYPE_Q4_0, int n_global = 8, int lo = 0, int hi = 1, int n_used = 6,
-            bool b = true, int64_t m = 256, int64_t n = 64, int64_t k = 512)
-        : type_a(type_a), n_global(n_global), lo(lo), hi(hi), n_used(n_used), b(b), m(m), n(n), k(k) {
+            bool b = true, int64_t m = 256, int64_t n = 64, int64_t k = 512, bool skip = false)
+        : type_a(type_a), n_global(n_global), lo(lo), hi(hi), n_used(n_used), b(b), m(m), n(n), k(k), skip(skip) {
             GGML_ASSERT(0 <= lo && lo < hi && hi <= n_global && n_used <= n_global);
         }
 
@@ -5266,7 +5267,7 @@ struct test_mul_mat_id_pool : public test_case {
                 std::vector<int32_t> data(t->ne[0]);
                 for (int i = 0; i < t->ne[0]; i++) {
                     const int32_t g = perm[i];
-                    data[i] = (g >= lo && g < hi) ? g - lo : 0;
+                    data[i] = (g >= lo && g < hi) ? g - lo : (skip ? GGML_MUL_MAT_ID_SKIP : 0);
                 }
                 ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
             }
@@ -10306,6 +10307,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat_id_pool(type_a,  8, 0,  1, 6, b, 256, n, 512));
                 test_cases.emplace_back(new test_mul_mat_id_pool(type_a,  8, 1,  3, 6, b, 256, n, 512));
                 test_cases.emplace_back(new test_mul_mat_id_pool(type_a, 64, 4, 64, 6, b, 256, n, 512));
+            }
+        }
+    }
+    // the same with out-of-pool slots skipped (GGML_MUL_MAT_ID_SKIP): mmvq, mmq (dedup + per-slot b), host fallback
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ2_XS, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_IQ1_M}) {
+        for (bool b : {true, false}) {
+            for (int n : {1, 3, 8, 9, 64, 256}) {
+                test_cases.emplace_back(new test_mul_mat_id_pool(type_a,  8, 0,  1, 6, b, 256, n, 512, true));
+                test_cases.emplace_back(new test_mul_mat_id_pool(type_a,  8, 1,  3, 6, b, 256, n, 512, true));
+                test_cases.emplace_back(new test_mul_mat_id_pool(type_a, 64, 4, 64, 6, b, 256, n, 512, true));
+                test_cases.emplace_back(new test_mul_mat_id_pool(type_a, 384, 300, 384, 8, b, 256, n, 512, true));
             }
         }
     }
