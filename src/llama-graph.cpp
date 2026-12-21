@@ -2200,6 +2200,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // (n_pool - 1) * n_expert_used rows per token, which is the price of the static graph.
     // The id arithmetic runs in F32 (exact: ids < 2^24) because ggml has no integer elementwise ops.
     const int n_pool = pools ? (int) pools->size() : 1;
+    // LLAMA_POOL_SKIP=0 restores the compute-every-slot graph (control); default on
+    static const bool pool_skip = [] { const char * e = getenv("LLAMA_POOL_SKIP"); return !(e && *e == '0'); }();
     GGML_ASSERT(!pools || (!weight_before_ffn && !gate_up_exps && !up_exps_b && !gate_exps_b && !down_exps_b &&
                            !up_exps_s && !gate_exps_s && !down_exps_s && n_pool >= 1));
     ggml_tensor * ids_f = pools ? ggml_cast(ctx0, selected_experts, GGML_TYPE_F32) : nullptr; // [n_expert_used, n_tokens]
@@ -2233,6 +2235,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 loc_e = ggml_scale_bias(ctx0, ids_f, 1.0f, -(float) pl.lo);
             }
             ggml_tensor * loc   = ggml_mul(ctx0, loc_e, in_p);
+            if (pool_skip) {
+                // fork: out-of-pool slots -> GGML_MUL_MAT_ID_SKIP (2^30) so the backend does no work for them and
+                // writes a finite 0 row (masked by weights_p as before). loc + S*(1 - in_p) is exact in F32: either
+                // loc + 0 or 0 + 2^30. In-pool slots are unchanged, so in-pool values are unchanged bit for bit;
+                // the pool sum gains x + (+0) instead of x + (+-0).
+                loc = ggml_add(ctx0, loc, ggml_scale_bias(ctx0, in_p, -(float) GGML_MUL_MAT_ID_SKIP, (float) GGML_MUL_MAT_ID_SKIP));
+            }
             ids_p     = ggml_cast(ctx0, loc, GGML_TYPE_I32);                        // exact integer floats
             cb(ids_p, "ffn_moe_pool_ids", il);
             weights_p = ggml_mul(ctx0, weights,

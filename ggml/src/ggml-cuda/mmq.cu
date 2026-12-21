@@ -197,6 +197,10 @@ void ggml_cuda_mul_mat_q(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
+        // skipped slots (GGML_MUL_MAT_ID_SKIP) get no compact row: prefill the maps so the quantize pass stays in
+        // bounds. Forward map: unused compact rows read src1 row 0. Inverse map: skipped slots scatter into the
+        // last compact row, which is unused whenever any slot is skipped (n_valid <= ne_get_rows - 1).
+        ggml_cuda_mmid_fill_i32(ids_src1.get(), ne_get_rows, dedup_bcast ? (int32_t) (ne_get_rows - 1) : 0, stream);
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
             ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
         CUDA_CHECK(cudaGetLastError());
@@ -270,6 +274,10 @@ void ggml_cuda_mul_mat_q(
         ncols_max, ncols_opt};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
+
+    // rows of skipped slots were not written by mmq: make them finite (0)
+    ggml_cuda_mmid_zero_skipped((const int32_t *) ids->data, ids->nb[1] / ggml_element_size(ids), (int) n_expert_used, (int) ne12,
+        (float *) dst_d, ne0, nb1 / sizeof(float), nb2 / sizeof(float), stream);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

@@ -176,3 +176,39 @@ void ggml_cuda_launch_mm_ids_helper(
             break;
     }
 }
+
+// fork (deepseek41 per-pool MoE, GGML_MUL_MAT_ID_SKIP): helpers for skipped expert slots in mul_mat_id.
+static __global__ void k_mmid_fill_i32(int32_t * __restrict__ p, const int64_t n, const int32_t v) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        p[i] = v;
+    }
+}
+
+void ggml_cuda_mmid_fill_i32(int32_t * p, int64_t n, int32_t v, cudaStream_t stream) {
+    if (n <= 0) {
+        return;
+    }
+    k_mmid_fill_i32<<<(n + 255)/256, 256, 0, stream>>>(p, n, v);
+}
+
+// dst [ne0, n_expert_used, n_tokens] (float, strides in elements): zero the rows of skipped slots (finite output)
+static __global__ void k_mmid_zero_skipped(const int32_t * __restrict__ ids, const int64_t si1, const int n_expert_used,
+        float * __restrict__ dst, const int64_t ne0, const int64_t s1, const int64_t s2) {
+    const int iex = blockIdx.y;
+    const int it  = blockIdx.z;
+    if (ids[it*si1 + iex] < GGML_MUL_MAT_ID_SKIP) {
+        return;
+    }
+    float * row = dst + it*s2 + iex*s1;
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < ne0; i += (int64_t) gridDim.x*blockDim.x) {
+        row[i] = 0.0f;
+    }
+}
+
+void ggml_cuda_mmid_zero_skipped(const int32_t * ids, int64_t si1, int n_expert_used, int n_tokens,
+        float * dst, int64_t ne0, int64_t s1, int64_t s2, cudaStream_t stream) {
+    GGML_ASSERT(n_tokens < 65536);
+    const dim3 grid(std::min<int64_t>((ne0 + 255)/256, 8), n_expert_used, n_tokens);
+    k_mmid_zero_skipped<<<grid, 256, 0, stream>>>(ids, si1, n_expert_used, dst, ne0, s1, s2);
+}

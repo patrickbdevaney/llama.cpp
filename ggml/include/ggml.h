@@ -222,6 +222,9 @@
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
 #define GGML_MAX_SRC            10
+// fork (deepseek41 per-pool MoE): a GGML_OP_MUL_MAT_ID id >= this value marks a skipped slot; backends that
+// support it write a finite (zero) row for it and do no work. 2^30 is exact in F32, so F32 id arithmetic can make it.
+#define GGML_MUL_MAT_ID_SKIP    (1 << 30)
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 

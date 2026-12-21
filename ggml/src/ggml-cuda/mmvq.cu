@@ -622,7 +622,7 @@ static __global__ void mul_mat_vec_q(
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
-    const     int blocks_per_row_x = ncols_x / qk;
+              int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
     const uint32_t channel_dst = blockIdx.y;
@@ -633,6 +633,11 @@ static __global__ void mul_mat_vec_q(
 
     ggml_cuda_pdl_sync();
     channel_x  = ncols_dst == 1 && ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
+    if (ncols_dst == 1 && ids && channel_x >= (uint32_t) GGML_MUL_MAT_ID_SKIP) {
+        // skipped expert slot (deepseek41 per-pool graphs): no dot products, finite 0 output, weight masked to 0 downstream
+        channel_x = 0;
+        blocks_per_row_x = 0;
+    }
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
@@ -894,7 +899,7 @@ static __global__ void mul_mat_vec_q_moe(
 
     const uint32_t token_idx   = threadIdx.y;
     const int      row0        = c_rows_per_block*blockIdx.x;
-    const int      blocks_per_row_x = ncols_x / qk;
+          int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
     const uint32_t channel_dst = blockIdx.y;
@@ -904,7 +909,11 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
-    const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
+          uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
+    if (channel_x >= (uint32_t) GGML_MUL_MAT_ID_SKIP) { // skipped expert slot, see mul_mat_vec_q
+        channel_x = 0;
+        blocks_per_row_x = 0;
+    }
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;

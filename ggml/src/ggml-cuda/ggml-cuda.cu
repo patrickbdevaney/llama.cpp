@@ -2004,7 +2004,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
+                assert(expert_to_use >= 0 && (expert_to_use < ne02 || expert_to_use >= GGML_MUL_MAT_ID_SKIP));
                 if (expert_to_use == i02) {
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -2014,7 +2014,23 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
     }
-    GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+    // skipped slots (GGML_MUL_MAT_ID_SKIP): no row of work; they gather the zero row n_valid of dst_sorted
+    // (n_valid <= ne_get_rows - 1 whenever a slot is skipped, so the row exists), and the forward map is padded
+    // with src1 row 0 so get_rows below stays in bounds.
+    const int64_t n_valid = (int64_t) ids_to_sorted_host.size();
+    GGML_ASSERT(n_valid <= ne_get_rows);
+    if (n_valid < ne_get_rows) {
+        for (int64_t i12 = 0; i12 < ne12; ++i12) {
+            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+                const int32_t e = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+                if (e >= GGML_MUL_MAT_ID_SKIP) {
+                    ids_from_sorted_host[i12*n_expert_used + iex] = (int32_t) n_valid;
+                }
+            }
+        }
+        ids_to_sorted_host.resize(ne_get_rows, 0);
+        CUDA_CHECK(cudaMemsetAsync((char *) dst_sorted.ptr + n_valid*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
+    }
 
     ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 
