@@ -15,6 +15,13 @@
 // experts come from the GGUF like tail experts (a second source tensor per projection), the cache has its own k, and
 // it starts warm with the previous pool's experts. Each expert is read from exactly one source slice, so the cached
 // bytes are the bytes the resident pool would have held.
+//
+// Miss handling (LLAMA_TIERED_MISS): "mask" (default) is the scheme above (absent rows leave the router's top-k, one
+// forward of delay). "fetch" is exact: the router is untouched, and a CPU custom op between each tiered layer's top-k
+// and its experts (fetch_sync) reads every missing selected row through the fetch threads, writes it into a cache slot
+// (evicting LRU rows this ubatch does not need) and returns the slot map. When one layer of one ubatch needs more
+// distinct rows than k, the excess goes to a shared per-ubatch overflow cache (n_ovf slots, one per buffer type, reused
+// by every layer: layers run in order and the custom op of layer L+1 runs only after the GPU finished layer L).
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -42,6 +49,7 @@ struct deepseek41_tiered {
 
     struct job {
         int li = 0, row = 0, slot = 0;
+        bool ovf = false;                      // fetch mode: slot of the overflow cache, not of the layer cache
         uint8_t * buf = nullptr;
         bool done = false;
         std::string err;
@@ -69,11 +77,16 @@ struct deepseek41_tiered {
         std::vector<uint8_t> src_of;           // [n_tail] span-local row -> index into srcs
         deepseek41_tiered_lru lru;
         std::vector<std::shared_ptr<job>> pending;   // fetches of the last plan, commit order
+        ggml_tensor * ovf[N_PROJ] = {};        // fetch mode: shared overflow cache [.., .., n_ovf] (null when n_ovf == 0)
+        struct deepseek41_tiered * rt = nullptr;   // owner (custom op user data is the layer)
+        int li = -1;                           // index of this layer in layers
     };
 
     int k = 0;                                 // max cache slots over the tiered layers (0: no layer caches)
     bool fixed = false;                        // every layer k == n_tail: every tiered expert cached at load, never changes
     int n_expert = 0;
+    bool miss_fetch = false;                   // LLAMA_TIERED_MISS=fetch
+    int  n_ovf = 0;                            // fetch mode: overflow slots (0: none)
     std::vector<layer> layers;                 // tiered layers, ascending il
     std::vector<int> layer_of;                 // [n_layer] index into layers or -1
 
@@ -184,12 +197,105 @@ struct deepseek41_tiered {
         }
     }
 
-    void upload(const layer & ly, int slot, const uint8_t * buf) const {
+    void upload(const layer & ly, int slot, const uint8_t * buf, bool ovf = false) const {
         size_t o = 0;
         for (int p = 0; p < N_PROJ; ++p) {
-            ggml_backend_tensor_set(ly.cache[p], buf + o, (size_t) slot * ly.part[p], ly.part[p]);
+            ggml_backend_tensor_set(ovf ? ly.ovf[p] : ly.cache[p], buf + o, (size_t) slot * ly.part[p], ly.part[p]);
             o += ly.part[p];
         }
+    }
+
+    // ------------------------------------------------------------------ LLAMA_TIERED_MISS=fetch
+    // Custom op (CPU backend, between a tiered layer's top-k and its experts). src[0] = I32 top-k ids of the ubatch
+    // (contiguous), dst = F32 [1, n_expert, 4]: plane 0 cache slot, 1 in-cache 0/1, 2 overflow slot, 3 in-overflow 0/1.
+    // The scheduler copied src[0] off the GPU after synchronising it, so no kernel is reading the caches; the uploads
+    // are synchronous and the next GPU split is queued after this returns.
+    static void fetch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+        (void) nth;
+        if (ith != 0) {
+            return;
+        }
+        layer & ly = *(layer *) ud;
+        const ggml_tensor * req = dst->src[0];
+        GGML_ASSERT(req->type == GGML_TYPE_I32 && ggml_is_contiguous(req) && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+        ly.rt->fetch_sync(ly, (const int32_t *) req->data, (int) ggml_nelements(req), (float *) dst->data);
+    }
+
+    void fetch_sync(layer & ly, const int32_t * req, int n, float * maps) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<deepseek41_tiered_lru::fetch> to_cache;
+        std::vector<int> to_ovf;
+        ly.lru.fetch_plan(req, n, to_cache, to_ovf);
+        if ((int) to_ovf.size() > n_ovf) {
+            fprintf(stderr, "deepseek41_tiered: layer %d needs %zu overflow slots, have %d (lower n_ubatch or raise "
+                            "LLAMA_TIERED_OVERFLOW)\n", ly.il, to_ovf.size(), n_ovf);
+            abort();
+        }
+        std::vector<std::shared_ptr<job>> jobs;
+        jobs.reserve(to_cache.size() + to_ovf.size());
+        {
+            std::lock_guard<std::mutex> g(mu);
+            for (const auto & f : to_cache) {
+                auto jb = std::make_shared<job>();
+                jb->li = ly.li; jb->row = f.row; jb->slot = f.slot;
+                jobs.push_back(jb);
+                queue.push_back(jb);
+            }
+            for (size_t i = 0; i < to_ovf.size(); ++i) {
+                auto jb = std::make_shared<job>();
+                jb->li = ly.li; jb->row = to_ovf[i]; jb->slot = (int) i; jb->ovf = true;
+                jobs.push_back(jb);
+                queue.push_back(jb);
+            }
+        }
+        if (!jobs.empty()) {
+            cv.notify_all();
+        }
+        // land in issue order (the bounded ring cannot deadlock, as in commit)
+        for (auto & jb : jobs) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                dcv.wait(lk, [&] { return jb->done; });
+            }
+            if (!jb->err.empty()) {
+                fprintf(stderr, "deepseek41_tiered: %s\n", jb->err.c_str());
+                abort();
+            }
+            upload(ly, jb->slot, jb->buf, jb->ovf);
+            {
+                std::lock_guard<std::mutex> g(mu);
+                ring_free.push_back(jb->buf);
+                jb->buf = nullptr;
+            }
+            cv.notify_all();
+        }
+        float * m_slot = maps;
+        float * m_in   = maps + n_expert;
+        float * o_slot = maps + 2 * n_expert;
+        float * o_in   = maps + 3 * n_expert;
+        for (int e = 0; e < n_expert; ++e) {
+            const int s = e >= ly.lo ? ly.lru.slot_of(e) : -1;
+            m_slot[e] = s < 0 ? 0.0f : (float) s;
+            m_in[e]   = s < 0 ? 0.0f : 1.0f;
+            o_slot[e] = 0.0f;
+            o_in[e]   = 0.0f;
+        }
+        for (size_t i = 0; i < to_ovf.size(); ++i) {
+            o_slot[to_ovf[i]] = (float) i;
+            o_in[to_ovf[i]]   = 1.0f;
+        }
+        fetched_sync += (long) jobs.size();
+        ovf_fetched  += (long) to_ovf.size();
+        if (!jobs.empty()) {
+            fwd_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+    }
+
+    // fetch mode, after a compute: close the forward's wait accounting
+    void end_forward_fetch(int n_tokens) {
+        fwd_wait.push_back(fwd_wait_ms);
+        fwd_wait_tok.push_back(n_tokens > 0 ? fwd_wait_ms / n_tokens : 0.0);
+        fwd_wait_ms = 0;
     }
 
     // k == n_tail: slot j = tail expert j, filled once
@@ -305,6 +411,10 @@ struct deepseek41_tiered {
     std::atomic<long> bytes_read{0};
     std::atomic<long> read_us{0};
     std::vector<double> commit_ms;
+    // fetch mode
+    long fetched_sync = 0, ovf_fetched = 0;
+    double fwd_wait_ms = 0;
+    std::vector<double> fwd_wait, fwd_wait_tok;   // per forward: fetch wait ms, and that / n_tokens
 
     std::string stats_json() const {
         long rows = 0, req = 0, hits = 0, fetches = 0, ev = 0, tr = 0;
@@ -331,6 +441,27 @@ struct deepseek41_tiered {
         for (const auto & ly : layers) {
             any_merged = any_merged || ly.merged;
         }
+        if (miss_fetch) {
+            auto pcts = [](std::vector<double> v, double & s, double & p50, double & p99) {
+                std::sort(v.begin(), v.end());
+                s = 0;
+                for (double x : v) {
+                    s += x;
+                }
+                p50 = v.empty() ? 0.0 : v[std::min(v.size() - 1, (size_t) (0.5  * (double) v.size()))];
+                p99 = v.empty() ? 0.0 : v[std::min(v.size() - 1, (size_t) (0.99 * (double) v.size()))];
+            };
+            double ws, w50, w99, ts, t50, t99;
+            pcts(fwd_wait, ws, w50, w99);
+            pcts(fwd_wait_tok, ts, t50, t99);
+            out.pop_back();
+            snprintf(b, sizeof(b),
+                     ", \"miss\": \"fetch\", \"n_ovf\": %d, \"misses_fetched\": %ld, \"overflow_fetched\": %ld, "
+                     "\"fetch_wait_ms_sum\": %.1f, \"fetch_wait_ms_fwd_p50\": %.3f, \"fetch_wait_ms_fwd_p99\": %.3f, "
+                     "\"fetch_wait_ms_tok_p50\": %.3f, \"fetch_wait_ms_tok_p99\": %.3f}",
+                     n_ovf, fetched_sync, ovf_fetched, ws, w50, w99, t50, t99);
+            out += b;
+        }
         if (!any_merged) {
             return out;   // no merged span: the line is unchanged
         }
@@ -338,7 +469,7 @@ struct deepseek41_tiered {
         out.pop_back();   // the closing brace
         out += ", \"groups\": {";
         for (int g = 0; g < 2; ++g) {
-            long gl = 0, grows = 0, greq = 0, ghits = 0, gfetch = 0, gev = 0, gtr = 0, gpre = 0, gbytes = 0;
+            long gl = 0, grows = 0, greq = 0, ghits = 0, gfetch = 0, gev = 0, gtr = 0, gpre = 0, govf = 0, gbytes = 0;
             int kmin = 0, kmax = 0, nmin = 0, nmax = 0;
             for (const auto & ly : layers) {
                 if (ly.merged != (g == 1)) {
@@ -350,15 +481,15 @@ struct deepseek41_tiered {
                 nmax = gl ? std::max(nmax, ly.n_tail) : ly.n_tail;
                 ++gl;
                 grows += ly.lru.rows; greq += ly.lru.req_tail; ghits += ly.lru.hits; gfetch += ly.lru.fetches;
-                gev += ly.lru.evictions; gtr += ly.lru.trimmed; gpre += ly.lru.preloaded;
+                gev += ly.lru.evictions; gtr += ly.lru.trimmed; gpre += ly.lru.preloaded; govf += ly.lru.overflowed;
                 gbytes += (long) (rec_bytes(ly) * (size_t) ly.k);
             }
             snprintf(b, sizeof(b),
                      "%s\"%s\": {\"layers\": %ld, \"k_min\": %d, \"k_max\": %d, \"span_min\": %d, \"span_max\": %d, "
                      "\"cache_bytes\": %ld, \"rows_layer_sum\": %ld, \"req_tail\": %ld, \"hits\": %ld, \"fetches\": %ld, "
-                     "\"evictions\": %ld, \"trimmed\": %ld, \"preloaded\": %ld, \"hit_rate\": %.4f}",
+                     "\"evictions\": %ld, \"trimmed\": %ld, \"preloaded\": %ld, \"overflowed\": %ld, \"hit_rate\": %.4f}",
                      g ? ", " : "", g ? "merged" : "tail", gl, kmin, kmax, nmin, nmax, gbytes, grows, greq, ghits, gfetch,
-                     gev, gtr, gpre, greq ? (double) ghits / (double) greq : 0.0);
+                     gev, gtr, gpre, govf, greq ? (double) ghits / (double) greq : 0.0);
             out += b;
         }
         out += "}}";
@@ -395,7 +526,7 @@ private:
             const auto t0 = std::chrono::steady_clock::now();
             std::string err;
             try {
-                read_expert(layers[jb->li], jb->row - layers[jb->li].lo, jb->buf);
+                read_expert(layers[jb->li], jb->row - layers[jb->li].lo, jb->buf);   // cache or overflow job alike
             } catch (const std::exception & e) {
                 err = e.what();
             }

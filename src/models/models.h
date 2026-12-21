@@ -1419,6 +1419,8 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     // contiguous); its tensors are skipped and its experts served from the cache. Set by setup_tiered (tiered mode).
     std::vector<uint8_t> tiered_merged;    // [n_layer]
     std::vector<int>     tiered_k_layer;   // [n_layer] cache slots per tiered layer (merged layers: LLAMA_TIERED_K_MERGED)
+    bool tiered_miss_fetch = false;        // LLAMA_TIERED_MISS=fetch: exact routing, misses read before the layer runs
+    int  tiered_n_ovf      = 0;            // fetch mode: shared per-ubatch overflow slots (LLAMA_TIERED_OVERFLOW)
     std::shared_ptr<struct deepseek41_tiered> tiered;
 
     void setup_tiered(llama_model_loader & ml);

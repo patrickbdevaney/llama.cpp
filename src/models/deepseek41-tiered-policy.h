@@ -9,6 +9,7 @@
 // Pure C++, no ggml: tests/test-deepseek41-tiered.cpp checks it against the engine header when that is present.
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <iterator>
 #include <list>
@@ -24,7 +25,7 @@ struct deepseek41_tiered_lru {
     int k = 0;
 
     // telemetry, summed over forwards
-    long rows = 0, req_tail = 0, hits = 0, fetches = 0, evictions = 0, trimmed = 0, preloaded = 0;
+    long rows = 0, req_tail = 0, hits = 0, fetches = 0, evictions = 0, trimmed = 0, preloaded = 0, overflowed = 0;
 
     deepseek41_tiered_lru() = default;
     deepseek41_tiered_lru(std::vector<uint8_t> is_tail, int k_) : tail(std::move(is_tail)), k(k_) { reset(); }
@@ -59,6 +60,64 @@ struct deepseek41_tiered_lru {
             slot[e] = s;
             out_fetch.push_back({e, s});
             ++preloaded;
+        }
+    }
+
+    // LLAMA_TIERED_MISS=fetch: one layer of one ubatch, before its experts run. Every distinct tiered row of req is
+    // made present: hits move to MRU; misses take cache slots (evicting from the LRU end, never a row this ubatch
+    // needs) while there are at most k needed rows, and the rest go to out_overflow (per-ubatch scratch, not cached).
+    // Counts distinct rows per call: req_tail, hits, fetches (into the cache), overflowed.
+    void fetch_plan(const int32_t * req, int n, std::vector<fetch> & out_fetch, std::vector<int> & out_overflow) {
+        rows += 1;
+        if (++pend_epoch == 0) {
+            std::fill(pend_mark.begin(), pend_mark.end(), 0);
+            pend_epoch = 1;
+        }
+        pend.clear();
+        int h = 0;
+        for (int i = 0; i < n; ++i) {
+            const int e = req[i];
+            if (e < 0 || e >= (int) tail.size() || !tail[e] || pend_mark[e] == pend_epoch) {
+                continue;
+            }
+            pend_mark[e] = pend_epoch;   // needed by this ubatch: pinned
+            ++req_tail;
+            if (slot[e] >= 0) {
+                ++hits;
+                ++h;
+                lru.splice(lru.end(), lru, pos[e]);
+            } else {
+                pend.push_back(e);
+            }
+        }
+        // pinned rows sit at the MRU end, so while fewer than k are cached the LRU front is never pinned
+        const int admit = std::min((int) pend.size(), std::max(0, k - h));
+        for (int i = 0; i < admit; ++i) {
+            const int e = pend[i];
+            int s;
+            if ((int) lru.size() >= k) {
+                const int v = lru.front();
+                if (pend_mark[v] == pend_epoch) {
+                    abort();   // cannot happen: pinned rows are fewer than k here
+                }
+                lru.pop_front();
+                pos[v] = std::list<int>::iterator();
+                s = slot[v];
+                slot[v] = -1;
+                ++evictions;
+            } else {
+                s = free_slots.back();
+                free_slots.pop_back();
+            }
+            lru.push_back(e);
+            pos[e] = std::prev(lru.end());
+            slot[e] = s;
+            out_fetch.push_back({e, s});
+            ++fetches;
+        }
+        for (size_t i = (size_t) admit; i < pend.size(); ++i) {
+            out_overflow.push_back(pend[i]);
+            ++overflowed;
         }
     }
 

@@ -1001,6 +1001,10 @@ struct llm_moe_pool {
     // tiered pool (DeepSeek-V4.1 384 GGUF): up/gate/down hold a slot cache, and the local id of expert e is
     // slot_map[e] (F32 [1, n_expert]) instead of e - lo
     ggml_tensor * slot_map = nullptr;
+
+    // optional membership map (F32 [1, n_expert], exact 0/1): in_p = in_map[e] instead of lo <= e < hi. Lets two
+    // pools share one id range (tiered cache + per-ubatch overflow slots, LLAMA_TIERED_MISS=fetch)
+    ggml_tensor * in_map = nullptr;
 };
 
 struct llm_graph_context {

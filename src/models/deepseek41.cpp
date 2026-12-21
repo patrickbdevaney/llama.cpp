@@ -9,6 +9,7 @@
 #include "llama-model-loader.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstdlib>
 #include <cmath>
@@ -509,6 +510,11 @@ void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
     if (span != "off" && span != "merge") {
         throw std::runtime_error("LLAMA_TIERED_SPAN must be off or merge, not '" + span + "'");
     }
+    const char * miss_env = getenv("LLAMA_TIERED_MISS");
+    const std::string miss = miss_env && *miss_env ? miss_env : "mask";
+    if (miss != "mask" && miss != "fetch") {
+        throw std::runtime_error("LLAMA_TIERED_MISS must be mask or fetch, not '" + miss + "'");
+    }
 
     const uint32_t n_main = hparams.n_layer();
     auto pool_meta = [&](llm_tensor t, uint32_t p, uint32_t il) -> const ggml_tensor * {
@@ -595,6 +601,47 @@ void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
 
     tiered_merged.assign(n_main, 0);
     tiered_k_layer.assign(n_main, 0);
+    tiered_miss_fetch = miss == "fetch";
+    tiered_n_ovf      = 0;
+
+    // LLAMA_TIERED_MISS=fetch: size the shared overflow cache (default: the largest span - k over the tiered layers,
+    // so any ubatch fits exactly) and check it against the room left after the caches
+    auto finish_miss = [&](double cache_bytes, size_t not_loaded) {
+        if (!tiered_miss_fetch) {
+            return;
+        }
+        int    o_def  = 0;
+        size_t slot_max = 0;
+        for (uint32_t il = 0; il < n_main; ++il) {
+            if (expert_tiered_pool[il] == 0xFFFFFFFFu) {
+                continue;
+            }
+            const int sp = tiered_merged[il] ? span_l[il] : nt_l[il];
+            if (tiered_k_layer[il] <= 0) {
+                throw std::runtime_error(format("LLAMA_TIERED_MISS=fetch needs at least one cache slot (layer %u has k 0)", il));
+            }
+            o_def    = std::max(o_def, sp - tiered_k_layer[il]);
+            slot_max = std::max(slot_max, slot_b[il]);
+        }
+        const char * oe = getenv("LLAMA_TIERED_OVERFLOW");
+        tiered_n_ovf = oe && *oe ? std::max(0, atoi(oe)) : o_def;
+        const double ovf_bytes = (double) tiered_n_ovf * (double) slot_max;
+        if (!ml.no_alloc) {
+            const double room = (double) free_mem - (double) (ml.n_bytes - not_loaded) - reserve - staging;
+            if (cache_bytes + ovf_bytes > room) {
+                if (dsv41_env_f("LLAMA_TIERED_STRICT", 1) != 0) {
+                    throw std::runtime_error(format("tiered: the caches (%.2f GiB) plus the fetch overflow (%d slots, %.2f GiB) "
+                                                    "do not fit in %.2f GiB; lower LLAMA_TIERED_K / LLAMA_TIERED_K_MERGED, or "
+                                                    "LLAMA_TIERED_OVERFLOW with a smaller n_ubatch, or set LLAMA_TIERED_STRICT=0",
+                                                    cache_bytes / GiB, tiered_n_ovf, ovf_bytes / GiB, room / GiB));
+                }
+                LLAMA_LOG_WARN("%s: the fetch overflow (%.2f GiB) does not fit the reserve; kept (exactness)\n",
+                               __func__, ovf_bytes / GiB);
+            }
+        }
+        LLAMA_LOG_INFO("%s: LLAMA_TIERED_MISS=fetch: exact routing, misses read before the layer runs; overflow %d slots "
+                       "(%.2f GiB, default %d)\n", __func__, tiered_n_ovf, ovf_bytes / GiB, o_def);
+    };
 
     if (span == "off") {
         // the original single-k path
@@ -620,6 +667,7 @@ void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
             }
         }
         LLAMA_LOG_INFO("%s: tiered k = %d of %d tail experts per layer (%.2f GiB cache)\n", __func__, k, n_tail, k * per_k / GiB);
+        finish_miss((double) k * (double) per_k, tail_bytes);
         return;
     }
 
@@ -698,6 +746,7 @@ void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
     LLAMA_LOG_INFO("%s: LLAMA_TIERED_SPAN=merge: %d merged layers (span %d..%d experts, k %d..%d, %.2f GiB not loaded as "
                    "weights), plain tiered k = %d; %.2f GiB cache in all\n", __func__, n_merged, span_lo, span_hi,
                    k_m_lo, k_m_hi, (skipped - tail_bytes) / GiB, tiered_k, cache / GiB);
+    finish_miss(cache, skipped);
 }
 
 // Build the slot caches on the buffer type of each layer's resident experts and start the fetch threads.
@@ -705,6 +754,7 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
     auto rt = std::make_shared<deepseek41_tiered>();
     rt->n_expert = (int) hparams.n_expert;
     rt->layer_of.assign(hparams.n_layer(), -1);
+    rt->miss_fetch = tiered_miss_fetch;
 
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_of;
     auto buft_of = [&](const ggml_tensor * t) -> ggml_backend_buffer_type_t {
@@ -719,6 +769,7 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
     static const llm_tensor projs[deepseek41_tiered::N_PROJ] = {LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_DOWN_EXPS};
 
     std::vector<std::vector<int>> warm;   // per tiered layer: rows to preload (merged span: the previous pool)
+    std::vector<ggml_backend_buffer_type_t> buft_l;   // per tiered layer: buffer type of its cache
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         const uint32_t p = expert_tiered_pool[il];
         if (p == 0xFFFFFFFFu) {
@@ -744,7 +795,7 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
         const ggml_backend_buffer_type_t buft = buft_of(home);
         ggml_context *& ctx = ctx_of[buft];
         if (ly.k > 0 && ctx == nullptr) {
-            ggml_init_params ip = { ggml_tensor_overhead() * 3 * hparams.n_layer() + 1024, nullptr, true };
+            ggml_init_params ip = { ggml_tensor_overhead() * (3 * hparams.n_layer() + 3) + 1024, nullptr, true };
             ctx = ggml_init(ip);
             rt->ctxs.push_back(ctx);
         }
@@ -831,12 +882,50 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
         rt->layer_of[il] = (int) rt->layers.size();
         rt->layers.push_back(std::move(ly));
         warm.push_back(std::move(rows));
+        buft_l.push_back(buft);
     }
     rt->k     = 0;
     rt->fixed = true;
     for (const auto & ly : rt->layers) {
         rt->k     = std::max(rt->k, ly.k);
         rt->fixed = rt->fixed && ly.k == ly.n_tail;
+    }
+    for (size_t li = 0; li < rt->layers.size(); ++li) {
+        rt->layers[li].rt = rt.get();   // stable from here on: layers is not resized again
+        rt->layers[li].li = (int) li;
+    }
+
+    // LLAMA_TIERED_MISS=fetch: one overflow cache per buffer type, shared by every tiered layer on it (same expert
+    // type and shape required). Not needed when every expert is cached (fixed).
+    if (rt->miss_fetch && !rt->fixed && tiered_n_ovf > 0) {
+        rt->n_ovf = tiered_n_ovf;
+        std::map<ggml_backend_buffer_type_t, std::array<ggml_tensor *, deepseek41_tiered::N_PROJ>> ovf_of;
+        for (size_t li = 0; li < rt->layers.size(); ++li) {
+            auto & ly = rt->layers[li];
+            GGML_ASSERT(ly.cache[0] != nullptr);
+            auto it = ovf_of.find(buft_l[li]);
+            if (it == ovf_of.end()) {
+                std::array<ggml_tensor *, deepseek41_tiered::N_PROJ> o = {};
+                ggml_context * ctx = ctx_of.at(buft_l[li]);
+                for (int i_proj = 0; i_proj < deepseek41_tiered::N_PROJ; ++i_proj) {
+                    const ggml_tensor * c = ly.cache[i_proj];
+                    o[i_proj] = ggml_new_tensor_3d(ctx, c->type, c->ne[0], c->ne[1], rt->n_ovf);
+                    ggml_format_name(o[i_proj], "tiered_overflow.%d.%s", (int) ovf_of.size(),
+                                     i_proj == 0 ? "ffn_gate_exps" : i_proj == 1 ? "ffn_up_exps" : "ffn_down_exps");
+                }
+                it = ovf_of.emplace(buft_l[li], o).first;
+            }
+            for (int i_proj = 0; i_proj < deepseek41_tiered::N_PROJ; ++i_proj) {
+                const ggml_tensor * c = ly.cache[i_proj];
+                const ggml_tensor * o = it->second[i_proj];
+                if (o->type != c->type || o->ne[0] != c->ne[0] || o->ne[1] != c->ne[1]) {
+                    throw std::runtime_error(format("tiered: layer %d experts differ in type or shape from the shared "
+                                                    "overflow cache; LLAMA_TIERED_MISS=fetch needs one expert format per device",
+                                                    ly.il));
+                }
+                ly.ovf[i_proj] = it->second[i_proj];
+            }
+        }
     }
 
     for (auto & [buft, ctx] : ctx_of) {
@@ -856,6 +945,11 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
             throw std::runtime_error(format("tiered: cannot allocate the slot cache in %s", ggml_backend_buft_name(buft)));
         }
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (rt->miss_fetch && !ml.no_alloc) {
+            // out-of-pool pairs read slot 0 of the cache and of the overflow with weight 0: keep never-written slots
+            // finite (zero IQ1_M blocks decode to 0) instead of whatever the allocation held
+            ggml_backend_buffer_clear(buf, 0);
+        }
         rt->bufs.push_back(buf);
         LLAMA_LOG_INFO("%s: slot cache %s %.2f MiB\n", __func__, ggml_backend_buft_name(buft),
                        ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0);
@@ -1532,6 +1626,9 @@ public:
         hm.resize(rt->n_expert);
         hs.resize(rt->n_expert);
         for (const auto & e : ents) {
+            if (!e.mask) {
+                continue;   // LLAMA_TIERED_MISS=fetch: no mask, the slot map is computed in the graph
+            }
             rt->fill_inputs(e.li, hm.data(), hs.data());
             ggml_backend_tensor_set(e.mask, hm.data(), 0, ggml_nbytes(e.mask));
             if (e.slot_map) {
@@ -1547,7 +1644,10 @@ public:
     bool needs_post_compute() const override { return rt->k > 0 && !ents.empty(); }
 
     void post_compute(const llama_ubatch * ubatch) override {
-        GGML_UNUSED(ubatch);
+        if (rt->miss_fetch) {
+            rt->end_forward_fetch(ubatch ? (int) ubatch->n_tokens : (int) n_tokens);
+            return;   // residency already updated inside the graph
+        }
         if (cp->warmup) {
             return;   // a warmup decode must not change residency
         }
@@ -1678,7 +1778,59 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
         ggml_tensor * router_logits = nullptr;
         std::vector<llm_moe_pool> pools_t;
         const int ti = inp_tiered ? pmodel.tiered->find(il) : -1;
-        if (ti >= 0) {
+        ggml_tensor * selected_in = nullptr;
+        if (ti >= 0 && pmodel.tiered->miss_fetch) {
+            // LLAMA_TIERED_MISS=fetch: the router is the resident model's (no mask). Its top-k goes to a CPU custom
+            // op that reads every missing selected expert into the cache before the experts below run; build_moe_ffn
+            // takes the same top-k through selected_experts_in, so the slot map covers exactly what it computes.
+            GGML_ASSERT(hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS && hparams.n_expert_groups <= 1);
+            const auto & tly = pmodel.tiered->layers[ti];
+            GGML_ASSERT(tly.k > 0);
+            llm_graph_input_tiered::ent e;
+            e.li = ti;
+
+            router_logits = build_lora_mm(layer.ffn_gate_inp, cur);
+            ggml_prec_set_acc(router_logits, GGML_PREC_F32);
+            cb(router_logits, "ffn_moe_logits", il);
+
+            ggml_tensor * probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, router_logits));
+            selected_in = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, ggml_add(ctx0, probs, exp_probs_b), hparams.n_expert_used()));
+            cb(selected_in, "ffn_moe_tiered_sel", il);
+
+            ggml_tensor * args[1] = { selected_in };
+            ggml_tensor * maps = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, n_expert, 4, 1, args, 1,
+                                                deepseek41_tiered::fetch_op, 1,
+                                                (void *) &pmodel.tiered->layers[ti]);
+            cb(maps, "ffn_moe_tiered_fetch", il);
+            auto plane = [&](int p) {
+                return ggml_view_2d(ctx0, maps, 1, n_expert, maps->nb[1], (size_t) p * maps->nb[2]);
+            };
+
+            pools_t = *moe_pools;
+            const int ip = tly.pool;
+            pools_t[ip].slot_map = plane(0);
+            // more pairs than cache slots: rows beyond k go to the shared overflow cache, a second pool over the
+            // same id range; membership then comes from the maps instead of lo/hi
+            const int64_t n_pairs = (int64_t) hparams.n_expert_used() * n_tokens;
+            if (n_pairs > tly.k && std::min<int64_t>(n_pairs, tly.n_tail) > tly.k) {
+                const int64_t worst = std::min<int64_t>(n_pairs, tly.n_tail) - tly.k;
+                if (worst > pmodel.tiered->n_ovf) {
+                    throw std::runtime_error(format("tiered: layer %d may need %" PRId64 " overflow slots for %" PRId64
+                                                    " tokens, have %d; lower n_ubatch or raise LLAMA_TIERED_OVERFLOW",
+                                                    il, worst, (int64_t) n_tokens, pmodel.tiered->n_ovf));
+                }
+                pools_t[ip].in_map = plane(1);
+                llm_moe_pool ov = pools_t[ip];
+                ov.gate     = tly.ovf[0];
+                ov.up       = tly.ovf[1];
+                ov.down     = tly.ovf[2];
+                ov.slot_map = plane(2);
+                ov.in_map   = plane(3);
+                pools_t.insert(pools_t.begin() + ip + 1, ov);
+            }
+            moe_pools = &pools_t;
+            inp_tiered->ents.push_back(e);
+        } else if (ti >= 0) {
             GGML_ASSERT(hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS && hparams.n_expert_groups <= 1);
             llm_graph_input_tiered::ent e;
             e.li = ti;
@@ -1723,7 +1875,7 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
                 il,
                 /* probs_in */ router_logits, /* gate_up_exps */ nullptr,
                 /* up_exps_s */ nullptr, /* gate_exps_s */ nullptr, /* down_exps_s */ nullptr,
-                /* selected_experts_in */ nullptr,
+                /* selected_experts_in */ selected_in,
                 moe_pools);
         cb(moe_out, "ffn_moe_out", il);
 

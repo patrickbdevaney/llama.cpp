@@ -2229,17 +2229,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             up_exps_p   = pl.up;
             gate_exps_p = pl.gate;
             down_exps_p = pl.down;
-            // step(x) = x > 0 ? 1 : 0; ids are integers so +-0.5 puts the edges strictly inside
-            ggml_tensor * ge_lo = ggml_step(ctx0, ggml_scale_bias(ctx0, ids_f,  1.0f, 0.5f - (float) pl.lo));
-            ggml_tensor * lt_hi = ggml_step(ctx0, ggml_scale_bias(ctx0, ids_f, -1.0f, (float) pl.hi - 0.5f));
-            ggml_tensor * in_p  = ggml_mul(ctx0, ge_lo, lt_hi);                     // [n_expert_used, n_tokens] 0/1
+            // get_rows wants 1-D ids here (2-D ids index a batched source)
+            auto sel_1d = [&]() {
+                ggml_tensor * sel = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+                return ggml_reshape_1d(ctx0, sel, ggml_nelements(sel));
+            };
+            ggml_tensor * in_p = nullptr;
+            if (pl.in_map) {
+                // explicit membership (exact 0/1 floats gathered per pair)
+                in_p = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, pl.in_map, sel_1d()), ids_f->ne[0], ids_f->ne[1]);
+            } else {
+                // step(x) = x > 0 ? 1 : 0; ids are integers so +-0.5 puts the edges strictly inside
+                ggml_tensor * ge_lo = ggml_step(ctx0, ggml_scale_bias(ctx0, ids_f,  1.0f, 0.5f - (float) pl.lo));
+                ggml_tensor * lt_hi = ggml_step(ctx0, ggml_scale_bias(ctx0, ids_f, -1.0f, (float) pl.hi - 0.5f));
+                in_p = ggml_mul(ctx0, ge_lo, lt_hi);                                // [n_expert_used, n_tokens] 0/1
+            }
             cb(in_p, "ffn_moe_pool_mask", il);
             ggml_tensor * loc_e = nullptr;
             if (pl.slot_map) {
-                // get_rows wants 1-D ids here (2-D ids index a batched source)
-                ggml_tensor * sel = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
-                sel   = ggml_reshape_1d(ctx0, sel, ggml_nelements(sel));
-                loc_e = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, pl.slot_map, sel), ids_f->ne[0], ids_f->ne[1]);
+                loc_e = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, pl.slot_map, sel_1d()), ids_f->ne[0], ids_f->ne[1]);
             } else {
                 loc_e = ggml_scale_bias(ctx0, ids_f, 1.0f, -(float) pl.lo);
             }
