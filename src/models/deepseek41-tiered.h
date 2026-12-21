@@ -99,6 +99,9 @@ struct deepseek41_tiered {
 
     ~deepseek41_tiered() {
         stop();
+        if (dump_f) {
+            fclose(dump_f);
+        }
         if (verify > 0) {
             fprintf(stderr, "deepseek41_tiered: VERIFY level %d: %ld checks, %ld mismatches\n", verify, verify_checked, verify_bad);
         }
@@ -301,6 +304,67 @@ struct deepseek41_tiered {
         }
         fprintf(stderr, "deepseek41_tiered: VERIFY resident pools vs file: %ld checks, %ld mismatches\n",
                 verify_checked - n0, verify_bad - bad0);
+    }
+
+    // ------------------------------------------------------------------ LLAMA_TIERED_DUMP (debug, default off)
+    // Record: "TDR1", int32 forward, layer, pool (-1: layer level), dtype (0 f32, 1 i32), int64 ne[4], int32 name length,
+    // name bytes, then the elements (4 bytes each, ne0 fastest). Read by tools/tiered_dump_diff.py.
+    FILE * dump_f = nullptr;
+    int dump_n = 0, dump_fwd = 0;
+    int dump_lo = 0, dump_hi = 3;      // LLAMA_TIERED_DUMP_LAYERS "a-b" (inclusive)
+    int dump_max_tokens = 16;          // LLAMA_TIERED_DUMP_MAX_TOKENS: larger ubatches (e.g. the reserve graph) mark nothing
+    bool dump_est_printed = false;
+
+    uint32_t keep_mask = 0;            // LLAMA_TIERED_KEEP: bits of dump_kind() to mark as outputs, without a dump file
+
+    bool dump_layer(int il, int64_t n_tokens) const {
+        return (dump_f || keep_mask) && il >= dump_lo && il <= dump_hi && n_tokens <= dump_max_tokens;
+    }
+
+    static int dump_kind(const char * name) {
+        static const char * kinds[] = {"ffn_in", "topk", "weights", "maps", "pool_ids", "pool_down", "pool_weighted", "pool_sum", "moe_out"};
+        for (int i = 0; i < (int) (sizeof(kinds) / sizeof(kinds[0])); ++i) {
+            if (strcmp(name, kinds[i]) == 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // index of this forward if it is dumped, else -1
+    int dump_take() {
+        return dump_f && dump_fwd < dump_n ? dump_fwd++ : -1;
+    }
+
+    void dump_raw(int fwd, int il, int pool, int dtype, const int64_t ne[4], const std::string & name, const void * data, size_t n_bytes) {
+        const int32_t h[4] = {fwd, il, pool, dtype};
+        const int32_t nl = (int32_t) name.size();
+        fwrite("TDR1", 1, 4, dump_f);
+        fwrite(h, sizeof(h), 1, dump_f);
+        fwrite(ne, sizeof(int64_t), 4, dump_f);
+        fwrite(&nl, sizeof(nl), 1, dump_f);
+        fwrite(name.data(), 1, name.size(), dump_f);
+        fwrite(data, 1, n_bytes, dump_f);
+    }
+
+    // reads a F32 or I32 tensor back row by row (views with contiguous rows are fine)
+    void dump_tensor(int fwd, int il, int pool, const std::string & name, const ggml_tensor * t) {
+        if (t->buffer == nullptr || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_I32) || t->nb[0] != 4) {
+            fprintf(stderr, "deepseek41_tiered: dump skips %s (layer %d pool %d)\n", name.c_str(), il, pool);
+            return;
+        }
+        std::vector<uint8_t> buf((size_t) ggml_nelements(t) * 4);
+        const size_t row = (size_t) t->ne[0] * 4;
+        size_t o = 0;
+        for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                    ggml_backend_tensor_get(t, buf.data() + o, i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3], row);
+                    o += row;
+                }
+            }
+        }
+        dump_raw(fwd, il, pool, t->type == GGML_TYPE_F32 ? 0 : 1, t->ne, name, buf.data(), buf.size());
     }
 
     // ------------------------------------------------------------------ LLAMA_TIERED_MISS=fetch

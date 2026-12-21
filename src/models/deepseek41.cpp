@@ -675,18 +675,29 @@ void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
     // (previous pool + LLAMA_TIERED_K) - LLAMA_TIERED_DEMOTE. Each is clamped to [0, span of that layer].
     const int  k_env    = std::max(0, (int) dsv41_env_f("LLAMA_TIERED_K", 16));
     const int  demote   = std::max(0, (int) dsv41_env_f("LLAMA_TIERED_DEMOTE", 16));
+    const bool merge_single = dsv41_env_f("LLAMA_TIERED_MERGE_SINGLE", 0) != 0;
     const char * kme    = getenv("LLAMA_TIERED_K_MERGED");
     const bool k_m_set  = kme && *kme;
     const int  k_m_env  = k_m_set ? std::max(0, atoi(kme)) : 0;
 
     size_t skipped = tail_bytes;   // file bytes that are not loaded as weights
     double need    = 0;            // cache bytes at the requested k
-    int n_merged = 0, k_m_lo = 0, k_m_hi = 0, span_lo = 0, span_hi = 0;
+    int n_merged = 0, k_m_lo = 0, k_m_hi = 0, span_lo = 0, span_hi = 0, n_single = 0;
     for (uint32_t il = 0; il < n_main; ++il) {
         if (expert_tiered_pool[il] == 0xFFFFFFFFu) {
             continue;
         }
         int k;
+        // Guard: a merge whose previous pool starts at expert 0 leaves the layer one pool. That layer (bounds [0,312,384])
+        // gives wrong output in fetch mode unless its ffn_moe_pool_sum is kept as a graph output; cause still open (not PDL,
+        // not CUDA graphs, not fusion; bytes and slot maps verified). Such a layer stays plain tiered unless
+        // LLAMA_TIERED_MERGE_SINGLE=1.
+        if (can_merge[il] && !merge_single && expert_pool_bounds[il][expert_tiered_pool[il] - 1] == 0) {
+            can_merge[il] = 0;
+            ++n_single;
+            LLAMA_LOG_WARN("%s: layer %u: merge skipped, would leave a single pool (LLAMA_TIERED_MERGE_SINGLE=1 to merge)\n",
+                           __func__, il);
+        }
         if (can_merge[il]) {
             tiered_merged[il] = 1;
             skipped += prev_b[il];
@@ -744,8 +755,8 @@ void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
         }
     }
     LLAMA_LOG_INFO("%s: LLAMA_TIERED_SPAN=merge: %d merged layers (span %d..%d experts, k %d..%d, %.2f GiB not loaded as "
-                   "weights), plain tiered k = %d; %.2f GiB cache in all\n", __func__, n_merged, span_lo, span_hi,
-                   k_m_lo, k_m_hi, (skipped - tail_bytes) / GiB, tiered_k, cache / GiB);
+                   "weights), %d single-pool merges skipped, plain tiered k = %d; %.2f GiB cache in all\n", __func__, n_merged,
+                   span_lo, span_hi, k_m_lo, k_m_hi, (skipped - tail_bytes) / GiB, n_single, tiered_k, cache / GiB);
     finish_miss(cache, skipped);
 }
 
@@ -756,6 +767,47 @@ void llama_model_deepseek41::create_tiered_cache(llama_model_loader & ml) {
     rt->layer_of.assign(hparams.n_layer(), -1);
     rt->miss_fetch = tiered_miss_fetch;
     rt->verify     = (int) dsv41_env_f("LLAMA_TIERED_VERIFY", 0);
+    // debug: LLAMA_TIERED_DUMP (file of per-layer MoE tensors) and LLAMA_TIERED_KEEP (only mark kinds as graph outputs)
+    if (const char * kp = getenv("LLAMA_TIERED_KEEP"); kp && *kp) {
+        std::string ks = kp;
+        size_t at = 0;
+        while (at <= ks.size()) {
+            const size_t c = std::min(ks.find(',', at), ks.size());
+            const std::string kind = ks.substr(at, c - at);
+            const int bit = deepseek41_tiered::dump_kind(kind.c_str());
+            if (bit < 0) {
+                throw std::runtime_error("LLAMA_TIERED_KEEP: unknown kind '" + kind + "' (ffn_in, topk, weights, maps, pool_ids, "
+                                         "pool_down, pool_weighted, pool_sum, moe_out)");
+            }
+            rt->keep_mask |= 1u << bit;
+            at = c + 1;
+        }
+    }
+    const char * dp = getenv("LLAMA_TIERED_DUMP");
+    if ((dp && *dp) || rt->keep_mask) {
+        rt->dump_max_tokens = (int) dsv41_env_f("LLAMA_TIERED_DUMP_MAX_TOKENS", 16);
+        if (const char * lr = getenv("LLAMA_TIERED_DUMP_LAYERS"); lr && *lr) {
+            int a = 0, b = 0;
+            const int n = sscanf(lr, "%d-%d", &a, &b);
+            if (n < 1 || a < 0 || (n == 2 && b < a)) {
+                throw std::runtime_error(std::string("LLAMA_TIERED_DUMP_LAYERS must be \"a-b\" or \"a\", not ") + lr);
+            }
+            rt->dump_lo = a;
+            rt->dump_hi = n == 2 ? b : a;
+        }
+    }
+    if (dp && *dp && !ml.no_alloc) {
+        rt->dump_f = fopen(dp, "wb");
+        if (!rt->dump_f) {
+            throw std::runtime_error(std::string("tiered: cannot open LLAMA_TIERED_DUMP file ") + dp);
+        }
+        rt->dump_n = (int) dsv41_env_f("LLAMA_TIERED_DUMP_N", 2);
+    }
+    if (rt->dump_f || rt->keep_mask) {
+        LLAMA_LOG_INFO("%s: LLAMA_TIERED_DUMP=%s LLAMA_TIERED_KEEP=%s: layers %d-%d, ubatches of <= %d tokens, %d forwards dumped\n",
+                       __func__, dp ? dp : "", getenv("LLAMA_TIERED_KEEP") ? getenv("LLAMA_TIERED_KEEP") : "",
+                       rt->dump_lo, rt->dump_hi, rt->dump_max_tokens, rt->dump_f ? rt->dump_n : 0);
+    }
 
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_of;
     auto buft_of = [&](const ggml_tensor * t) -> ggml_backend_buffer_type_t {
@@ -1663,9 +1715,25 @@ public:
         return params.ubatch.n_tokens == n_tokens;
     }
 
-    bool needs_post_compute() const override { return rt->k > 0 && !ents.empty(); }
+    bool needs_post_compute() const override { return (rt->k > 0 && !ents.empty()) || !dump.empty(); }
 
     void post_compute(const llama_ubatch * ubatch) override {
+        if (!dump.empty() && !cp->warmup) {
+            const int fwd = rt->dump_take();
+            if (fwd >= 0) {
+                for (const auto & d : dump) {
+                    rt->dump_tensor(fwd, d.il, d.pool, d.name, d.t);
+                }
+                for (const auto & m : dump_meta) {
+                    const int64_t ne[4] = {4, 1, 1, 1};
+                    rt->dump_raw(fwd, m[0], m[1], 1, ne, "pool_meta", &m[2], 4 * sizeof(int32_t));
+                }
+                fflush(rt->dump_f);
+            }
+        }
+        if (rt->k <= 0 || ents.empty()) {
+            return;
+        }
         if (rt->miss_fetch) {
             rt->end_forward_fetch(ubatch ? (int) ubatch->n_tokens : (int) n_tokens);
             return;   // residency already updated inside the graph
@@ -1688,6 +1756,15 @@ public:
     const llama_cparams * cp;
     const int64_t n_tokens;
     std::vector<ent> ents;
+
+    // LLAMA_TIERED_DUMP: graph outputs read back after the compute; pool_meta = {il, pool, lo, hi, slot_map, in_map}
+    struct dent {
+        int il, pool;
+        std::string name;
+        ggml_tensor * t;
+    };
+    std::vector<dent> dump;
+    std::vector<std::array<int32_t, 6>> dump_meta;
 
 private:
     std::vector<float>   hm, hs;
@@ -1725,6 +1802,29 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
             ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1,      n_tokens), 1.0f),
             ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc - 1, n_tokens), 0.0f), 0);
     cb(pre_mix, "hc_pre_init", -1);
+
+    if (inp_tiered && (pmodel.tiered->dump_f || pmodel.tiered->keep_mask) && !pmodel.tiered->dump_est_printed) {
+        // LLAMA_TIERED_DUMP: compute-buffer bytes the marked outputs keep alive, per dumped layer, for a 3-token ubatch
+        pmodel.tiered->dump_est_printed = true;
+        const int64_t T = 3, E = hparams.n_embd, U = hparams.n_expert_used();
+        const int il_hi = (int) std::min<int64_t>(pmodel.tiered->dump_hi, n_layer - 1);
+        for (int il = pmodel.tiered->dump_lo; il <= il_hi; ++il) {
+            const int ti = pmodel.tiered->find(il);
+            if (ti < 0 || (size_t) il >= pmodel.expert_pools.size()) {
+                continue;
+            }
+            const auto & tl = pmodel.tiered->layers[ti];
+            int64_t n_pool = (int64_t) pmodel.expert_pools[il].size();
+            if (pmodel.tiered->miss_fetch && U * T > tl.k && std::min<int64_t>(U * T, tl.n_tail) > tl.k) {
+                ++n_pool;   // overflow pool
+            }
+            // ffn_in + moe_out [E, T]; topk + weights [U, T]; maps [n_expert, 4]; pool_sum [E, U, T];
+            // per pool: ids [U, T], down + weighted [E, U, T]
+            const int64_t n = 2 * E * T + 2 * U * T + 4 * (int64_t) hparams.n_expert + E * U * T + n_pool * (U * T + 2 * E * U * T);
+            LLAMA_LOG_INFO("%s: LLAMA_TIERED_DUMP: layer %d (%" PRId64 " pools): about %.2f MiB more compute buffer at 3 tokens "
+                           "(upper bound, the marked tensors are not reused)\n", __func__, il, n_pool, 4.0 * (double) n / 1048576.0);
+        }
+    }
 
     for (int il = 0; il < n_layer; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
@@ -1884,6 +1984,7 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
             inp_tiered->ents.push_back(e);
         }
 
+        ggml_tensor * ffn_in = cur;
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
                 layer.ffn_up_exps,
@@ -1900,6 +2001,57 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
                 /* selected_experts_in */ selected_in,
                 moe_pools);
         cb(moe_out, "ffn_moe_out", il);
+
+        if (ti >= 0 && pmodel.tiered->dump_layer(il, n_tokens)) {
+            // LLAMA_TIERED_DUMP: mark this layer's MoE tensors as outputs; post_compute reads them back
+            auto & dl = inp_tiered->dump;
+            const bool to_file = pmodel.tiered->dump_f != nullptr;
+            // LLAMA_TIERED_DUMP marks every kind and records it; LLAMA_TIERED_KEEP alone only marks its kinds
+            auto add = [&](ggml_tensor * t, int pool, const char * nm) {
+                if (!to_file && !(pmodel.tiered->keep_mask >> deepseek41_tiered::dump_kind(nm) & 1u)) {
+                    return;
+                }
+                ggml_set_output(t);
+                if (to_file) {
+                    dl.push_back({il, pool, nm, t});
+                }
+            };
+            add(ffn_in, -1, "ffn_in");
+            add(moe_out, -1, "moe_out");
+            const std::string sfx = "-" + std::to_string(il);
+            const int n_pool = moe_pools ? (int) moe_pools->size() : 0;
+            auto pool_of = [&](const ggml_tensor * w) {
+                for (int ip = 0; ip < n_pool; ++ip) {
+                    if ((*moe_pools)[ip].down == w) {
+                        return ip;
+                    }
+                }
+                return -1;
+            };
+            for (int ip = 0; to_file && ip < n_pool; ++ip) {
+                const auto & pl = (*moe_pools)[ip];
+                inp_tiered->dump_meta.push_back({(int32_t) il, ip, pl.lo, pl.hi, pl.slot_map ? 1 : 0, pl.in_map ? 1 : 0});
+            }
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor * t = ggml_graph_node(gf, i);
+                const std::string nm = ggml_get_name(t);
+                if (nm == "ffn_moe_topk" + sfx) {
+                    add(t, -1, "topk");
+                } else if (nm == "ffn_moe_weights" + sfx) {
+                    add(t, -1, "weights");
+                } else if (nm == "ffn_moe_tiered_fetch" + sfx) {
+                    add(t, -1, "maps");
+                } else if (nm == "ffn_moe_pool_sum" + sfx) {
+                    add(t, -1, "pool_sum");
+                } else if (nm == "ffn_moe_down" + sfx && t->op == GGML_OP_MUL_MAT_ID) {
+                    const int ip = pool_of(t->src[0]);
+                    add(t->src[2], ip, "pool_ids");
+                    add(t, ip, "pool_down");
+                } else if (nm == "ffn_moe_weighted" + sfx && t->src[0] && t->src[0]->op == GGML_OP_MUL_MAT_ID) {
+                    add(t, pool_of(t->src[0]->src[0]), "pool_weighted");
+                }
+            }
+        }
 
         // REAP heal gain: scales the routed weighted sum only, never the shared expert. The
         // reference sums y = sum_k w_k * expert_k(x) + shared(x), and every routed expert ends in
