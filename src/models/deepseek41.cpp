@@ -511,7 +511,7 @@ void llama_model_deepseek41::setup_tiered(llama_model_loader & ml) {
         throw std::runtime_error("LLAMA_TIERED_SPAN must be off or merge, not '" + span + "'");
     }
     const char * miss_env = getenv("LLAMA_TIERED_MISS");
-    const std::string miss = miss_env && *miss_env ? miss_env : "mask";
+    const std::string miss = miss_env && *miss_env ? miss_env : "fetch";  // exact by default (owner 12-21); mask = lossy, faster
     if (miss != "mask" && miss != "fetch") {
         throw std::runtime_error("LLAMA_TIERED_MISS must be mask or fetch, not '" + miss + "'");
     }

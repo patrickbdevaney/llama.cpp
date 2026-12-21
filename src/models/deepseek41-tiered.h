@@ -16,8 +16,8 @@
 // it starts warm with the previous pool's experts. Each expert is read from exactly one source slice, so the cached
 // bytes are the bytes the resident pool would have held.
 //
-// Miss handling (LLAMA_TIERED_MISS): "mask" (default) is the scheme above (absent rows leave the router's top-k, one
-// forward of delay). "fetch" is exact: the router is untouched, and a CPU custom op between each tiered layer's top-k
+// Miss handling (LLAMA_TIERED_MISS): "fetch" (default) is exact, "mask" is the older lossy scheme above (absent rows
+// leave the router's top-k, one forward of delay; faster, but output departs from the full model). "fetch": the router is untouched, and a CPU custom op between each tiered layer's top-k
 // and its experts (fetch_sync) reads every missing selected row through the fetch threads, writes it into a cache slot
 // (evicting LRU rows this ubatch does not need) and returns the slot map. When one layer of one ubatch needs more
 // distinct rows than k, the excess goes to a shared per-ubatch overflow cache (n_ovf slots, one per buffer type, reused
