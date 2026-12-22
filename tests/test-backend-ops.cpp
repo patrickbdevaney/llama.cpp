@@ -11256,8 +11256,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // Sparse flash attention prefill: K >= 2*8*n_kv_max selects the single-query gather for nb > 1.
-    for (int64_t nb : {9, 64}) {
+    // Sparse flash attention prefill: K >= 2*8*n_kv_max selects the gather for nb > 1.
+    // nb <= 4 uses the single-query variant, nb > 4 the wide one for D=512 (GGML_CUDA_FA_SPARSE_WIDE=0: single-query).
+    for (int64_t nb : {3, 8, 9, 64}) {
         test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 640));
         test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 16384, nb, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  640));
     }

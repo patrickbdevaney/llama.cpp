@@ -116,6 +116,39 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
+// GGML_CUDA_FA_SPARSE_PREFILL=0: old gather rule for batches (all queries vs one dense pass), no D=512 wide variant.
+static bool ggml_cuda_fa_sparse_prefill_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_FA_SPARSE_PREFILL");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// GGML_CUDA_FA_SPARSE_WIDE=0: no D=512 wide variant (8 queries share one gathered list).
+static bool ggml_cuda_fa_sparse_wide_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_FA_SPARSE_WIDE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// GGML_CUDA_FA_SPARSE_KMIN=<f>: D=512 batches go sparse if K >= f*n_gather (default 2).
+[[maybe_unused]] static float ggml_cuda_fa_sparse_kmin_d512() {
+    static const float kmin = [] {
+        const char * e = getenv("GGML_CUDA_FA_SPARSE_KMIN");
+        const float v = e ? (float) atof(e) : 2.0f;
+        return v > 0.0f ? v : 2.0f;
+    }();
+    return kmin;
+}
+
+bool ggml_cuda_flash_attn_ext_mma_f16_wide_sparse_enabled(const int DKQ) {
+    // the D=256 wide variant predates these switches and stays on
+    return DKQ != 512 || (ggml_cuda_fa_sparse_prefill_enabled() && ggml_cuda_fa_sparse_wide_enabled());
+}
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -132,13 +165,20 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
+    if (ncols1 > 1 && !ggml_cuda_flash_attn_ext_mma_f16_wide_sparse_enabled(int(Q->ne[0]))) {
+        return false;
+    }
+
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
-    const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+    const int64_t n_q_gather = ggml_cuda_fa_sparse_prefill_enabled() ? std::min<int64_t>(Q->ne[1], 64/ncols2) : Q->ne[1];
+    const int64_t n_gather   = (ncols1 == 1 ? n_q_gather : ncols1) * (int64_t) n_kv_max;
+
+    const float kmin = Q->ne[0] == 512 && Q->ne[1] > 1 ? ggml_cuda_fa_sparse_kmin_d512() : 2.0f;
 
     return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, 2*n_gather);
+        K->ne[1] >= std::max<int64_t>(4096, int64_t(kmin*float(n_gather)));
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
@@ -150,7 +190,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
-        constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
+        // the wide tile is only picked below when the arch is not Turing-only (which caps ncols1 at 32/ncols2)
+        const bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2) &&
+            ggml_cuda_flash_attn_ext_mma_f16_wide_sparse_enabled(DKQ) &&
+            !(GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING);
         if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2>(ctx, dst);
             return;
