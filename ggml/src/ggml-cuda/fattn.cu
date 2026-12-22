@@ -134,12 +134,12 @@ static bool ggml_cuda_fa_sparse_wide_enabled() {
     return enabled;
 }
 
-// GGML_CUDA_FA_SPARSE_KMIN=<f>: D=512 batches go sparse if K >= f*n_gather (default 2).
+// GGML_CUDA_FA_SPARSE_KMIN=<f>: D=512 batches go sparse if K >= f*n_gather (default 1; was 2 before LO-S3k).
 [[maybe_unused]] static float ggml_cuda_fa_sparse_kmin_d512() {
     static const float kmin = [] {
         const char * e = getenv("GGML_CUDA_FA_SPARSE_KMIN");
-        const float v = e ? (float) atof(e) : 2.0f;
-        return v > 0.0f ? v : 2.0f;
+        const float v = e ? (float) atof(e) : 1.0f;
+        return v > 0.0f ? v : 1.0f;
     }();
     return kmin;
 }

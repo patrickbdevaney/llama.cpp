@@ -1390,7 +1390,39 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
     // Chunks are multiples of 32 rows and a short tail joins the last one: the CUDA backend switches to
     // another mat-mul kernel at <= 16 columns, which rounds differently (~2e-3) and changes top-k picks.
     ggml_tensor * idx_k_p = ggml_permute(ctx0, idx_k, 0, 2, 1, 3);
+    // LLAMA_DSV41_IDX_FUSE (default on): put the heads in dim 0 of the product so the head sum needs
+    // no [n_comp, nt, n_head] transposes. mul_mat(q [D, n_head*nt], k [D, n_comp]) -> [n_head*nt, n_comp],
+    // relu, times w [n_head*nt] broadcast, sum over each n_head run -> [nt, n_comp], one small 2D
+    // transpose. Same element ops and head-sum order; only the mat-mul orientation changes, so it is
+    // not bit-exact (judged by the closeness rule). =0 keeps the swap02 path.
+    static const bool idx_fuse = [] {
+        const char * e = getenv("LLAMA_DSV41_IDX_FUSE");
+        return !(e && e[0] == '0');
+    }();
+    // prefill only (>= 32 query rows): decode and spec-verify graphs keep the bit-exact path
+    const bool fuse = idx_fuse && n_stream == 1 && idx_k->ne[1] == 1 && nt >= 32;
+    ggml_tensor * idx_k_2d = nullptr;
+    if (fuse) {
+        idx_k_2d = ggml_view_2d(ctx0, idx_k, idx_k->ne[0], n_comp, idx_k->nb[2], 0);
+        if (idx_k_2d->type != GGML_TYPE_F32) {
+            idx_k_2d = ggml_cast(ctx0, idx_k_2d, GGML_TYPE_F32);                     // src1 of the mat-mul
+        }
+    }
     auto score_rows = [&](ggml_tensor * q, ggml_tensor * w) {
+        if (fuse) {
+            const int64_t n = q->ne[2];
+            ggml_tensor * q2 = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
+            q2 = ggml_reshape_2d(ctx0, q2, q->ne[0], q->ne[1]*n);                    // [D, n_head*n]
+            ggml_tensor * w2 = ggml_is_contiguous(w) ? w : ggml_cont(ctx0, w);
+            w2 = ggml_reshape_2d(ctx0, w2, w->ne[0]*w->ne[1], 1);                    // [n_head*n, 1]
+            ggml_tensor * s = ggml_mul_mat(ctx0, q2, idx_k_2d);                       // [n_head*n, n_comp]
+            s = ggml_relu(ctx0, s);
+            s = ggml_mul(ctx0, s, w2);
+            s = ggml_reshape_2d(ctx0, s, q->ne[1], n*n_comp);                         // [n_head, n*n_comp]
+            s = ggml_sum_rows(ctx0, s);                                              // [1, n*n_comp]
+            s = ggml_reshape_2d(ctx0, s, n, n_comp);
+            return ggml_cont(ctx0, ggml_transpose(ctx0, s));                          // [n_comp, n]
+        }
         ggml_tensor * s = ggml_mul_mat(ctx0, idx_k_p, ggml_permute(ctx0, q, 0, 2, 1, 3));
         s = dsv41_swap02(ctx0, s);
         s = ggml_relu(ctx0, s);
