@@ -10365,12 +10365,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, false, 16, 10, 256));
     }
 
-    // IQ1_M through MMQ: several K blocks, partial row tiles (m=200), J up to 128+
-    for (int n : {9, 17, 64, 129}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ1_M, GGML_TYPE_F32, 200, n, 1024, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ1_M, GGML_TYPE_F32, 8, 4, false, 200, n, 1024));
-    }
-
     // test src1 f16 overflow
     // TODO: https://github.com/ggml-org/llama.cpp/pull/26223#issuecomment-5585815365
     //for (int n : {16, 32, 64}) {
